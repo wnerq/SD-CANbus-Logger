@@ -1,13 +1,21 @@
 /*
   SD-CANbus-Logger.ino
-  Firmware: V16
+  Firmware: V17
 
   Project: SD-CANbus-Logger
   Target: ESP32-D0WD-V3-based CAN logger hardware
   Framework target: Arduino-ESP32 3.3.x / ESP-IDF 5.x
 
+  V17 purpose:
+    - Preserve V16 CAN logging, rotation, file management, and transfer behavior.
+    - Stop automatically destroying/recreating the mDNS responder when AP/STA
+      interfaces or addresses change; retain the responder and HTTP service.
+    - Record AP/STA lifecycle events through a bounded callback-to-loop queue.
+    - Expose build-time mDNS AP/STA netif configuration and event telemetry.
+    - Continue to report query/response visibility limitations honestly.
+    - Use one firmware version definition across serial, API, and browser Help/About.
+
   V16 purpose:
-    - Preserve V15 CAN logging, rotation, file management, and transfer behavior.
     - Treat intermittent mDNS hostname resolution as a known, unresolved issue.
     - Add persistent mDNS lifecycle/interface diagnostics and bounded telemetry.
     - Report query/response visibility limitations instead of implying runtime health.
@@ -175,7 +183,7 @@
 // -----------------------------------------------------------------------------
 
 static const char PROJECT_NAME[] = "SD-CANbus-Logger";
-static const char FIRMWARE_VERSION[] = "V16";
+static const char FIRMWARE_VERSION[] = "V17";
 static const char BUILD_LABEL[] = __DATE__ " " __TIME__;
 
 static const char WIFI_AP_SSID[] = "SD-CANbus-Logger";
@@ -611,6 +619,21 @@ WebServer server(80);
 Preferences preferences;
 Preferences diagnosticPreferences;
 
+// Wi-Fi callbacks run outside loop(); defer persistent diagnostic writes to loop().
+struct WiFiEventDiagnosticRecord {
+  int32_t eventId;
+  uint32_t uptimeMs;
+  int32_t disconnectReason;
+};
+static const uint8_t WIFI_EVENT_DIAGNOSTIC_QUEUE_LENGTH = 16;
+QueueHandle_t wifiEventDiagnosticQueue = nullptr;
+volatile uint32_t wifiEventDiagnosticAccepted = 0;
+volatile uint32_t wifiEventDiagnosticDrops = 0;
+uint32_t wifiEventDiagnosticProcessed = 0;
+int32_t wifiEventDiagnosticLastId = -1;
+uint32_t wifiEventDiagnosticLastUptimeMs = 0;
+char wifiEventDiagnosticLastName[24] = "none";
+
 bool preferencesReady = false;
 bool diagnosticPreferencesReady = false;
 bool wifiApStarted = false;
@@ -637,13 +660,14 @@ uint32_t mdnsStartFailures = 0;
 uint32_t mdnsRestartCount = 0;
 int8_t mdnsLastInterfaceMask = -1;
 char mdnsLastResult[64] = "not attempted";
-char mdnsLastRestartReason[48] = "startup";
+char mdnsLastRestartReason[48] = "none; automatic interface restart disabled";
 uint32_t mdnsLastSuccessMs = 0;
 uint32_t mdnsServiceAddFailures = 0;
 uint32_t mdnsInterfaceChangeCount = 0;
 uint32_t mdnsLifecycleEventCount = 0;
 uint32_t mdnsLastEventMs = 0;
 uint32_t mdnsLastServiceAddMs = 0;
+uint32_t mdnsLastInterfaceChangeMs = 0;
 int8_t mdnsLastStartInterfaceMask = -1;
 bool mdnsHttpServiceAdded = false;
 char mdnsLastEvent[32] = "none";
@@ -659,6 +683,16 @@ char mdnsLastStartStaIp[16] = "0.0.0.0";
 static const bool MDNS_QUERY_RX_INSTRUMENTED = false;
 static const bool MDNS_RESPONSE_TX_INSTRUMENTED = false;
 static const bool MDNS_RUNTIME_RESOLUTION_VERIFIED = false;
+#if defined(CONFIG_MDNS_PREDEF_NETIF_STA) && CONFIG_MDNS_PREDEF_NETIF_STA
+static const bool MDNS_STA_NETIF_ENABLED = true;
+#else
+static const bool MDNS_STA_NETIF_ENABLED = false;
+#endif
+#if defined(CONFIG_MDNS_PREDEF_NETIF_AP) && CONFIG_MDNS_PREDEF_NETIF_AP
+static const bool MDNS_AP_NETIF_ENABLED = true;
+#else
+static const bool MDNS_AP_NETIF_ENABLED = false;
+#endif
 
 
 // Commands received during a synchronous HTTP transfer are acknowledged and
@@ -925,6 +959,7 @@ int findNextFaultSubsystem(int startIndex);
 void startWiFi();
 void startStationConnection(const String &ssid, const String &password, bool saveCredentials);
 void updateWiFiState();
+void serviceWiFiEventDiagnostics();
 void startMDNSIfNeeded();
 void restartMDNS(const char *reason);
 void printMDNSStatus();
@@ -1050,20 +1085,48 @@ void setup() {
   }
   captureBootCheckpoint("Settings loaded");
 
+  // Register event diagnostics before starting either Wi-Fi interface so the
+  // AP-start and initial STA connection lifecycle are not missed.
+  wifiEventDiagnosticQueue = xQueueCreate(
+      WIFI_EVENT_DIAGNOSTIC_QUEUE_LENGTH, sizeof(WiFiEventDiagnosticRecord));
+  if (!wifiEventDiagnosticQueue) {
+    addEvent("ERROR", "Wi-Fi event diagnostic queue allocation failed");
+  }
+
+  WiFi.onEvent(
+    [](WiFiEvent_t event, WiFiEventInfo_t info) {
+      if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+        lastStaDisconnectReason = (int)info.wifi_sta_disconnected.reason;
+      }
+
+      bool relevant =
+          event == ARDUINO_EVENT_WIFI_AP_START ||
+          event == ARDUINO_EVENT_WIFI_AP_STOP ||
+          event == ARDUINO_EVENT_WIFI_STA_START ||
+          event == ARDUINO_EVENT_WIFI_STA_STOP ||
+          event == ARDUINO_EVENT_WIFI_STA_CONNECTED ||
+          event == ARDUINO_EVENT_WIFI_STA_GOT_IP ||
+          event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED;
+      if (!relevant || !wifiEventDiagnosticQueue) return;
+
+      WiFiEventDiagnosticRecord record;
+      record.eventId = (int32_t)event;
+      record.uptimeMs = millis();
+      record.disconnectReason =
+          event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED
+              ? (int32_t)info.wifi_sta_disconnected.reason : 0;
+      if (xQueueSend(wifiEventDiagnosticQueue, &record, 0) == pdTRUE) {
+        wifiEventDiagnosticAccepted++;
+      } else {
+        wifiEventDiagnosticDrops++;
+      }
+    }
+  );
+
   // Start AP first so a recovery/configuration interface is always available.
   startWiFi();
   initializeSystemNetworkIdentityCache();
   captureBootCheckpoint("Wi-Fi AP started");
-
-WiFi.onEvent(
-  [](WiFiEvent_t event, WiFiEventInfo_t info) {
-    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-      lastStaDisconnectReason =
-          (int)info.wifi_sta_disconnected.reason;
-    }
-  },
-  ARDUINO_EVENT_WIFI_STA_DISCONNECTED
-);
 
   // Initialize SD using the board's documented SPI pin assignments.
   initializeSDCard();
@@ -1080,6 +1143,7 @@ WiFi.onEvent(
 
   startMDNSIfNeeded();
   addEvent("INFO", "mDNS query RX and response TX counters are not exposed by the public Arduino API");
+  addEvent("INFO", "mDNS responder will remain initialized across AP/STA interface changes");
   enqueueFaultEvent("MDNS", "API_LIMIT", 0,
                    "Public Arduino mDNS API exposes no responder query RX or answer TX counters");
   captureBootCheckpoint("mDNS initialized");
@@ -1131,6 +1195,7 @@ void loop() {
 
   server.handleClient();
   serviceSerial();
+  serviceWiFiEventDiagnostics();
   updateWiFiState();
   serviceWiFiScan();
   updateCANState();
@@ -3558,6 +3623,45 @@ void updateWiFiState() {
   }
 }
 
+void serviceWiFiEventDiagnostics() {
+  if (!wifiEventDiagnosticQueue) return;
+
+  WiFiEventDiagnosticRecord record;
+  while (xQueueReceive(wifiEventDiagnosticQueue, &record, 0) == pdTRUE) {
+    const char *eventName = "WIFI_EVENT";
+    const char *severity = "INFO";
+    char detail[80];
+
+    switch ((WiFiEvent_t)record.eventId) {
+      case ARDUINO_EVENT_WIFI_AP_START: eventName = "AP_START"; break;
+      case ARDUINO_EVENT_WIFI_AP_STOP: eventName = "AP_STOP"; severity = "WARN"; break;
+      case ARDUINO_EVENT_WIFI_STA_START: eventName = "STA_START"; break;
+      case ARDUINO_EVENT_WIFI_STA_STOP: eventName = "STA_STOP"; severity = "WARN"; break;
+      case ARDUINO_EVENT_WIFI_STA_CONNECTED: eventName = "STA_CONNECTED"; break;
+      case ARDUINO_EVENT_WIFI_STA_GOT_IP: eventName = "STA_GOT_IP"; break;
+      case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: eventName = "STA_DISCONNECTED"; severity = "WARN"; break;
+      default: break;
+    }
+
+    if (record.eventId == (int32_t)ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      snprintf(detail, sizeof(detail), "%s at %lu ms; reason=%ld",
+               eventName, (unsigned long)record.uptimeMs,
+               (long)record.disconnectReason);
+    } else {
+      snprintf(detail, sizeof(detail), "%s at %lu ms",
+               eventName, (unsigned long)record.uptimeMs);
+    }
+
+    wifiEventDiagnosticProcessed++;
+    wifiEventDiagnosticLastId = record.eventId;
+    wifiEventDiagnosticLastUptimeMs = record.uptimeMs;
+    snprintf(wifiEventDiagnosticLastName, sizeof(wifiEventDiagnosticLastName),
+             "%s", eventName);
+    addEvent(severity, detail);
+    enqueueFaultEvent("WIFI", eventName, (uint16_t)record.eventId, detail);
+  }
+}
+
 void recordMDNSLifecycleEvent(const char *severity, const char *eventName,
                               uint16_t code, const char *detail) {
   const char *safeSeverity = severity ? severity : "INFO";
@@ -3583,9 +3687,9 @@ void startMDNSIfNeeded() {
   snprintf(apIp, sizeof(apIp), "%s", wifiApStarted ? WiFi.softAPIP().toString().c_str() : "0.0.0.0");
   snprintf(staIp, sizeof(staIp), "%s", wifiStaConnected ? WiFi.localIP().toString().c_str() : "0.0.0.0");
 
-  bool interfaceSetChanged = (mdnsLastInterfaceMask != interfaceMask);
-  bool addressChanged = (strcmp(mdnsObservedApIp, apIp) != 0) ||
-                        (strcmp(mdnsObservedStaIp, staIp) != 0);
+  const bool interfaceSetChanged = (mdnsLastInterfaceMask != interfaceMask);
+  const bool addressChanged = (strcmp(mdnsObservedApIp, apIp) != 0) ||
+                              (strcmp(mdnsObservedStaIp, staIp) != 0);
 
   if (interfaceSetChanged || addressChanged) {
     const int8_t previousMask = mdnsLastInterfaceMask;
@@ -3593,27 +3697,20 @@ void startMDNSIfNeeded() {
     snprintf(mdnsObservedStaIp, sizeof(mdnsObservedStaIp), "%s", staIp);
     mdnsLastInterfaceMask = interfaceMask;
     mdnsInterfaceChangeCount++;
+    mdnsLastInterfaceChangeMs = millis();
 
     char detail[80];
     snprintf(detail, sizeof(detail),
-             "Network change mask %d->%d; AP=%s; STA=%s",
+             "Wi-Fi change mask %d->%d; AP=%s; STA=%s; responder retained",
              (int)previousMask, (int)interfaceMask, apIp, staIp);
     recordMDNSLifecycleEvent("INFO", "IF_CHANGE", (uint16_t)(interfaceMask + 1), detail);
-
-    if (mdnsStarted) {
-      MDNS.end();
-      mdnsStarted = false;
-      mdnsHttpServiceAdded = false;
-      mdnsRestartCount++;
-      recordMDNSLifecycleEvent("INFO", "STOP_IF_CHANGE", (uint16_t)interfaceMask,
-                               "mDNS responder stopped after interface/address change");
-    }
-
-    lastMdnsAttemptMs = 0;
-    snprintf(mdnsLastRestartReason, sizeof(mdnsLastRestartReason),
-             interfaceSetChanged ? "Wi-Fi interface set change" : "Wi-Fi address change");
   }
 
+  // Do not tear down/recreate the global mDNS responder when AP/STA state or
+  // addresses change. ESP-IDF mDNS has predefined STA/AP netifs; destroying the
+  // responder here can interrupt both interfaces and discard service state.
+  // Initialize once when at least one interface is available. Retry only if
+  // initialization or HTTP service registration failed.
   if (interfaceMask == 0 || mdnsStarted) return;
   if (lastMdnsAttemptMs != 0 &&
       (uint32_t)(millis() - lastMdnsAttemptMs) < MDNS_RETRY_INTERVAL_MS) return;
@@ -3628,7 +3725,7 @@ void startMDNSIfNeeded() {
   mdnsLastStartInterfaceMask = interfaceMask;
 
   if (MDNS.begin(MDNS_HOSTNAME)) {
-    bool serviceAdded = MDNS.addService("http", "tcp", 80);
+    const bool serviceAdded = MDNS.addService("http", "tcp", 80);
     mdnsLastServiceAddMs = millis();
     mdnsHttpServiceAdded = serviceAdded;
 
@@ -3644,7 +3741,6 @@ void startMDNSIfNeeded() {
                "Responder initialized; mask=%d; AP=%s; STA=%s; HTTP service added",
                (int)interfaceMask, mdnsLastStartApIp, mdnsLastStartStaIp);
       recordMDNSLifecycleEvent("INFO", "START_OK", 0, detail);
-
       Serial.printf("[mDNS] Initialized; hostname=%s.local; mask=%d; AP=%s; STA=%s; HTTP service added.\n",
                     MDNS_HOSTNAME, (int)interfaceMask,
                     mdnsLastStartApIp, mdnsLastStartStaIp);
@@ -3667,8 +3763,6 @@ void startMDNSIfNeeded() {
   } else {
     mdnsStartFailures++;
     mdnsHttpServiceAdded = false;
-    // ESPmDNS::begin() can fail after mdns_init() succeeded (for example,
-    // hostname registration failure). Release any partially initialized state.
     MDNS.end();
     snprintf(mdnsLastResult, sizeof(mdnsLastResult), "MDNS.begin returned false");
 
@@ -3707,6 +3801,9 @@ void printMDNSStatus() {
   Serial.printf("Known issue:                 YES - intermittent hostname resolution\n");
   Serial.printf("Responder initialized:       %s\n", mdnsStarted ? "YES" : "NO");
   Serial.printf("HTTP service registered:     %s\n", mdnsHttpServiceAdded ? "YES" : "NO");
+  Serial.printf("Build mDNS netifs:           AP=%s; STA=%s\n",
+                MDNS_AP_NETIF_ENABLED ? "ENABLED" : "DISABLED",
+                MDNS_STA_NETIF_ENABLED ? "ENABLED" : "DISABLED");
   Serial.printf("Current interface mask:      %d (AP=1, STA=2)\n", (int)mask);
   Serial.printf("AP interface:                %s (%s)\n", wifiApStarted ? "UP" : "DOWN", WiFi.softAPIP().toString().c_str());
   Serial.printf("STA interface:               %s (%s)\n", wifiStaConnected ? "UP" : "DOWN", wifiStaConnected ? WiFi.localIP().toString().c_str() : "0.0.0.0");
@@ -3720,7 +3817,11 @@ void printMDNSStatus() {
   Serial.printf("HTTP service add failures:  %lu\n", (unsigned long)mdnsServiceAddFailures);
   Serial.printf("Last service-add attempt:      %lu ms uptime\n", (unsigned long)mdnsLastServiceAddMs);
   Serial.printf("Interface changes:           %lu\n", (unsigned long)mdnsInterfaceChangeCount);
-  Serial.printf("Restarts:                    %lu\n", (unsigned long)mdnsRestartCount);
+  Serial.printf("Manual restarts:             %lu\n", (unsigned long)mdnsRestartCount);
+  Serial.printf("Last interface change:       %lu ms uptime\n", (unsigned long)mdnsLastInterfaceChangeMs);
+  Serial.printf("Auto restart on Wi-Fi change: DISABLED\n");
+  Serial.printf("Wi-Fi events processed/drop: %lu / %lu\n", (unsigned long)wifiEventDiagnosticProcessed, (unsigned long)wifiEventDiagnosticDrops);
+  Serial.printf("Last Wi-Fi event:             %s (%lu ms uptime)\n", wifiEventDiagnosticLastName, (unsigned long)wifiEventDiagnosticLastUptimeMs);
   Serial.printf("Lifecycle events:            %lu\n", (unsigned long)mdnsLifecycleEventCount);
   Serial.printf("Last event:                  %s (%lu ms uptime)\n",
                 mdnsLastEvent, (unsigned long)mdnsLastEventMs);
@@ -5151,6 +5252,17 @@ String makeStatusJson(StatusJsonTimings *timings) {
   json += "\"mdnsStartSuccesses\":" + String(mdnsStartSuccesses) + ",";
   json += "\"mdnsStartFailures\":" + String(mdnsStartFailures) + ",";
   json += "\"mdnsRestarts\":" + String(mdnsRestartCount) + ",";
+  json += "\"mdnsManualRestarts\":" + String(mdnsRestartCount) + ",";
+  json += "\"mdnsAutoRestartOnWiFiChange\":false,";
+  json += "\"mdnsApNetifEnabled\":" + String(MDNS_AP_NETIF_ENABLED ? "true" : "false") + ",";
+  json += "\"mdnsStaNetifEnabled\":" + String(MDNS_STA_NETIF_ENABLED ? "true" : "false") + ",";
+  json += "\"mdnsLastInterfaceChangeUptimeMs\":" + String(mdnsLastInterfaceChangeMs) + ",";
+  json += "\"wifiEventDiagnosticAccepted\":" + String((uint32_t)wifiEventDiagnosticAccepted) + ",";
+  json += "\"wifiEventDiagnosticDrops\":" + String((uint32_t)wifiEventDiagnosticDrops) + ",";
+  json += "\"wifiEventDiagnosticProcessed\":" + String(wifiEventDiagnosticProcessed) + ",";
+  json += "\"wifiEventDiagnosticLastId\":" + String(wifiEventDiagnosticLastId) + ",";
+  json += "\"wifiEventDiagnosticLastName\":\"" + jsonEscape(String(wifiEventDiagnosticLastName)) + "\",";
+  json += "\"wifiEventDiagnosticLastUptimeMs\":" + String(wifiEventDiagnosticLastUptimeMs) + ",";
   json += "\"mdnsKnownIssue\":true,";
   json += "\"mdnsRuntimeResolutionVerified\":" + String(MDNS_RUNTIME_RESOLUTION_VERIFIED ? "true" : "false") + ",";
   json += "\"mdnsQueryRxInstrumented\":" + String(MDNS_QUERY_RX_INSTRUMENTED ? "true" : "false") + ",";
@@ -5697,7 +5809,7 @@ function organizeDashboardPages(){
   const legacy=document.getElementById('legacyCardGrid');
   if(legacy)legacy.remove();
   const help=document.createElement('section');help.className='card';
-  help.innerHTML='<h2>Help / About</h2><p>SD-CANbus-Logger is a local-first CAN monitoring and logging device. The browser interface is hosted by the device; internet access and a dedicated application are not required.</p><div class="row"><span>Firmware</span><span class="value">__FIRMWARE_VERSION__</span></div><div class="row"><span>Local access point</span><span class="value">192.168.4.1</span></div><div class="row"><span>mDNS</span><span class="value">sd-canbus-logger.local</span></div><p class="small muted"><strong>Known issue:</strong> mDNS hostname resolution is intermittent. A running/initialized responder does not prove that clients can resolve the hostname. Use the displayed AP or STA IP address if hostname resolution fails. Lifecycle and interface diagnostics are recorded to /diag/faults.csv when SD is available; query reception and response transmission counters are not exposed by the current public Arduino mDNS API.</p><p class="small muted">CAN operates at 250 kbit/s in listen-only mode. Captures are stored as versioned binary files under /diag and can be converted offline with the supplied BIN-to-ASC utility. Stop capture before browsing or downloading SD files.</p><p class="small muted">Infrastructure Wi-Fi credentials are configured through the USB serial command interface. The access point remains available as a recovery interface.</p>';
+  help.innerHTML='<h2>Help / About</h2><p>SD-CANbus-Logger is a local-first CAN monitoring and logging device. The browser interface is hosted by the device; internet access and a dedicated application are not required.</p><div class="row"><span>Firmware</span><span class="value">__FIRMWARE_VERSION__</span></div><div class="row"><span>Local access point</span><span class="value">192.168.4.1</span></div><div class="row"><span>mDNS</span><span class="value">sd-canbus-logger.local</span></div><p class="small muted"><strong>Known issue:</strong> mDNS hostname resolution is intermittent. A running/initialized responder does not prove that clients can resolve the hostname. Use the displayed AP or STA IP address if hostname resolution fails. AP/STA lifecycle changes are recorded to /diag/faults.csv. The responder is no longer destroyed/recreated when the STA interface joins or changes address. Query reception and response transmission counters are not exposed by the current public Arduino mDNS API.</p><p class="small muted">CAN operates at 250 kbit/s in listen-only mode. Captures are stored as versioned binary files under /diag and can be converted offline with the supplied BIN-to-ASC utility. Stop capture before browsing or downloading SD files.</p><p class="small muted">Infrastructure Wi-Fi credentials are configured through the USB serial command interface. The access point remains available as a recovery interface.</p>';
   panels.help.appendChild(help);
 }
 function showPage(pageId){
