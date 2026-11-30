@@ -1,16 +1,16 @@
 /*
   SD-CANbus-Logger.ino
-  Firmware: V12
+  Firmware: V13
 
   Project: SD-CANbus-Logger
   Target: ESP32-D0WD-V3-based CAN logger hardware
   Framework target: Arduino-ESP32 3.3.x / ESP-IDF 5.x
 
-  V12 purpose:
-    - Limit each binary CAN capture to 8 MiB, with record capacity derived from
-      the 32-byte header and fixed 22-byte record format.
-    - Stop, drain excess queued records, and finalize automatically at the limit.
-    - Report the limit state and intentionally excluded queued frames.
+  V13 purpose:
+    - Automatically rotate binary CAN capture files at a configurable size.
+    - Persist the selected file-size limit (1-64 MiB) and expose it through
+      browser and serial interfaces.
+    - Preserve queued CAN records across file rotation and continue capture.
 
   V11 purpose:
     - Add independent always-on diagnostic event history and SD snapshot capture.
@@ -165,7 +165,7 @@
 // -----------------------------------------------------------------------------
 
 static const char PROJECT_NAME[] = "SD-CANbus-Logger";
-static const char FIRMWARE_VERSION[] = "V12";
+static const char FIRMWARE_VERSION[] = "V13";
 static const char BUILD_LABEL[] = __DATE__ " " __TIME__;
 
 static const char WIFI_AP_SSID[] = "SD-CANbus-Logger";
@@ -279,13 +279,12 @@ struct CanLogRecord {
 #pragma pack(pop)
 static_assert(sizeof(CanLogFileHeader) == 32, "CAN log header size changed");
 static_assert(sizeof(CanLogRecord) == 22, "CAN log record size changed");
-// One authoritative capture limit. Record capacity is derived from the on-card
-// format so the final file never contains a partial record or exceeds this size.
-static const uint32_t CAN_LOG_MAX_FILE_SIZE_BYTES = 8UL * 1024UL * 1024UL;
-static const uint32_t CAN_LOG_MAX_RECORDS =
-    (CAN_LOG_MAX_FILE_SIZE_BYTES - sizeof(CanLogFileHeader)) / sizeof(CanLogRecord);
-static_assert(CAN_LOG_MAX_FILE_SIZE_BYTES > sizeof(CanLogFileHeader),
-              "CAN log size limit must accommodate the file header");
+// User-selectable per-file rotation threshold. Capacity is derived from the
+// binary format; valid settings are 1-64 MiB. Default is 8 MiB.
+static const uint8_t CAN_LOG_MIN_FILE_SIZE_MIB = 1;
+static const uint8_t CAN_LOG_MAX_FILE_SIZE_MIB = 64;
+static const uint8_t CAN_LOG_DEFAULT_FILE_SIZE_MIB = 8;
+static const uint32_t CAN_LOG_MAX_DOWNLOAD_BYTES = 64UL * 1024UL * 1024UL;
 
 // Fault IDs represent independent fault conditions. Several conditions can be
 // active simultaneously within the same subsystem.
@@ -621,6 +620,7 @@ File canLogFile;
 volatile bool canLoggingActive = false;
 uint32_t canLogEnqueueInFlight = 0; // Protected by canMux.
 bool canLoggingStopping = false;
+bool canLogRotating = false;
 bool canLogFileOpen = false;
 char canLogCurrentPath[40] = "";
 uint32_t canLogFileSequence = 0;
@@ -635,8 +635,9 @@ uint32_t canLogMaxWriteMs = 0;
 uint32_t canLogLastBatchRecords = 0;
 uint32_t canLogQueueHighWater = 0;
 uint32_t canLogStartTimestampUs = 0;
-bool canLogLimitReached = false;
-uint32_t canLogLimitDiscardedFrames = 0;
+uint32_t canLogMaxFileSizeBytes = CAN_LOG_DEFAULT_FILE_SIZE_MIB * 1024UL * 1024UL;
+uint32_t canLogCurrentFileRecords = 0;
+uint32_t canLogRotationCount = 0;
 uint32_t canLogLastFlushMs = 0;
 bool canRecoveryRequested = false;
 bool canRxTaskStarted = false;
@@ -883,6 +884,7 @@ String makeCANLoggingJson();
 void handleCANLoggingStatus();
 void handleCANLoggingStart();
 void handleCANLoggingStop();
+void handleCANLoggingConfig();
 void updateCANState();
 void canReceiveTask(void *parameter);
 void printCANFrames(uint8_t requestedCount);
@@ -1315,7 +1317,7 @@ void serviceVerboseDiagnostics() {
     recordDiagnostic(DIAG_ID_CAN_DRIVER_MISSED, DIAG_TYPE_U32,
                      canDriverRxMissedCount + canDriverRxOverrunCount);
     recordDiagnostic(DIAG_ID_CAN_LOG_STATE, DIAG_TYPE_BOOL,
-                     canLoggingActive ? 1 : (canLoggingStopping ? 2 : 0));
+                     canLoggingActive ? 1 : (canLoggingStopping ? 2 : (canLogRotating ? 3 : 0)));
     recordDiagnostic(DIAG_ID_CAN_LOG_FRAMES_WRITTEN, DIAG_TYPE_U32, canLogFramesWritten);
     recordDiagnostic(DIAG_ID_CAN_LOG_WRITE_FAILURES, DIAG_TYPE_U32, canLogWriteFailures);
     recordDiagnostic(DIAG_ID_CAN_LOG_LAST_WRITE_MS, DIAG_TYPE_U32, canLogLastWriteMs);
@@ -1395,6 +1397,7 @@ bool requestDiagnosticCapture(const char *reason, bool automatic) {
   diagnosticCaptureSummary += "wifi_sta_connected," + String(wifiStaConnected ? 1 : 0) + "\r\n";
   diagnosticCaptureSummary += "can_logging_active," + String(canLoggingActive ? 1 : 0) + "\r\n";
   diagnosticCaptureSummary += "can_logging_stopping," + String(canLoggingStopping ? 1 : 0) + "\r\n";
+  diagnosticCaptureSummary += "can_logging_rotating," + String(canLogRotating ? 1 : 0) + "\r\n";
   diagnosticCaptureSummary += "can_frames_received," + String(canFramesReceived) + "\r\n";
   diagnosticCaptureSummary += "can_frames_written," + String(canLogFramesWritten) + "\r\n";
   diagnosticCaptureSummary += "can_queue_depth," + String(canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0) + "\r\n";
@@ -1439,7 +1442,7 @@ void failDiagnosticCapture(const char *reason) {
 
 void serviceDiagnosticCapture() {
   if (!diagnosticCapturePending && !diagnosticCaptureWriting) return;
-  if (canLoggingActive || canLoggingStopping || canLogFileOpen || sdOperationActive) return;
+  if (canLoggingActive || canLoggingStopping || canLogRotating || canLogFileOpen || sdOperationActive) return;
   if (!sdReady) {
     if (diagnosticCaptureWriting) {
       diagnosticCaptureFile.close();
@@ -1820,6 +1823,9 @@ void initializeFaultSystem() {
     verboseLoggingEnabled = diagnosticPreferences.getBool("verbose", false);
     loopDiagnosticThresholdMs = constrain(diagnosticPreferences.getUInt("loopMs", 100), DIAG_MIN_LOOP_THRESHOLD_MS, DIAG_MAX_LOOP_THRESHOLD_MS);
     diagnosticSampleIntervalMs = constrain(diagnosticPreferences.getUInt("diagMs", DIAG_DEFAULT_SAMPLE_INTERVAL_MS), DIAG_MIN_SAMPLE_INTERVAL_MS, DIAG_MAX_SAMPLE_INTERVAL_MS);
+    uint32_t savedCanFileMiB = diagnosticPreferences.getUInt("canFileMiB", CAN_LOG_DEFAULT_FILE_SIZE_MIB);
+    savedCanFileMiB = constrain(savedCanFileMiB, (uint32_t)CAN_LOG_MIN_FILE_SIZE_MIB, (uint32_t)CAN_LOG_MAX_FILE_SIZE_MIB);
+    canLogMaxFileSizeBytes = savedCanFileMiB * 1024UL * 1024UL;
     diagnosticPreferences.end();
   }
 
@@ -2116,7 +2122,7 @@ bool isTextDiagnosticFile(const String &path) {
 }
 
 void printSDDirectory(const char *path) {
-  if (canLoggingActive || canLoggingStopping) { Serial.println(F("[SD] File inspection paused while CAN capture is active.")); return; }
+  if (canLoggingActive || canLoggingStopping || canLogRotating) { Serial.println(F("[SD] File inspection paused while CAN capture is active.")); return; }
   if (!sdReady || sdOperationActive) {
     Serial.println(F("[SD] Unavailable or busy."));
     return;
@@ -2158,7 +2164,7 @@ void printSDDirectory(const char *path) {
 }
 
 void printSDFile(const char *path, const char *mode, uint16_t lineCount) {
-  if (canLoggingActive || canLoggingStopping) { Serial.println(F("[SD] File inspection paused while CAN capture is active.")); return; }
+  if (canLoggingActive || canLoggingStopping || canLogRotating) { Serial.println(F("[SD] File inspection paused while CAN capture is active.")); return; }
   if (!sdReady || sdOperationActive) {
     Serial.println(F("[SD] Unavailable or busy."));
     return;
@@ -2238,7 +2244,7 @@ void printSDFile(const char *path, const char *mode, uint16_t lineCount) {
 
 void handleFileList() {
   uint32_t started = micros();
-  if (canLoggingActive || canLoggingStopping) { sendHttpResponse(503, "application/json", "{\"error\":\"CAN capture active; file inspection paused\"}"); recordHttp("GET", "/api/files", started, 503); return; }
+  if (canLoggingActive || canLoggingStopping || canLogRotating) { sendHttpResponse(503, "application/json", "{\"error\":\"CAN capture active; file inspection paused\"}"); recordHttp("GET", "/api/files", started, 503); return; }
   String path = server.hasArg("path") ? server.arg("path") : "/diag";
   if (!sdReady || !isAllowedSDPath(path, true)) {
     sendHttpResponse(sdReady ? 400 : 503, "application/json", "{\"error\":\"SD unavailable or path rejected\"}");
@@ -2284,7 +2290,7 @@ void handleFileList() {
 
 void handleFileView() {
   uint32_t started = micros();
-  if (canLoggingActive || canLoggingStopping) { sendHttpResponse(503, "text/plain", "CAN capture active; file inspection paused"); recordHttp("GET", "/api/file", started, 503); return; }
+  if (canLoggingActive || canLoggingStopping || canLogRotating) { sendHttpResponse(503, "text/plain", "CAN capture active; file inspection paused"); recordHttp("GET", "/api/file", started, 503); return; }
   String path = server.arg("path");
   if (!sdReady || !isAllowedSDPath(path, false) || !isTextDiagnosticFile(path) || sdOperationActive) {
     int code = !sdReady ? 503 : (sdOperationActive ? 503 : 400);
@@ -2318,7 +2324,7 @@ void handleFileView() {
 
 void handleFileDownload() {
   uint32_t started = micros();
-  if (canLoggingActive || canLoggingStopping) { sendHttpResponse(503, "text/plain", "CAN capture active; file inspection paused"); recordHttp("GET", "/download", started, 503); return; }
+  if (canLoggingActive || canLoggingStopping || canLogRotating) { sendHttpResponse(503, "text/plain", "CAN capture active; file inspection paused"); recordHttp("GET", "/download", started, 503); return; }
   String path = server.arg("path");
   if (!sdReady || !isAllowedSDPath(path, false) || sdOperationActive) {
     int code = !sdReady ? 503 : (sdOperationActive ? 503 : 400);
@@ -2345,12 +2351,12 @@ void handleFileDownload() {
   size_t expected = file.size();
   // Protect the ESP32 from attempting browser downloads of legacy oversized
   // binary captures created before the per-capture limit was introduced.
-  if (path.endsWith(".BIN") && expected > CAN_LOG_MAX_FILE_SIZE_BYTES) {
+  if (path.endsWith(".BIN") && expected > CAN_LOG_MAX_DOWNLOAD_BYTES) {
     file.close();
     sdOperationActive = false;
     sdFileOperationFailures++;
     sendHttpResponse(413, "text/plain",
-                     "Binary CAN capture exceeds the 8 MiB web-download limit. "
+                     "Binary CAN capture exceeds the 64 MiB web-download safety limit. "
                      "Remove the SD card and copy this legacy file with a card reader.");
     recordHttp("GET", "/download", started, 413);
     return;
@@ -2584,28 +2590,28 @@ void canReceiveTask(void *parameter) {
 // waits for SD I/O. A full queue causes an explicitly counted logging drop.
 // -----------------------------------------------------------------------------
 
-bool startCANLogging() {
-  if (!sdReady) { Serial.println(F("[CAN LOG] SD card is not mounted.")); return false; }
-  if (canLoggingActive || canLogFileOpen) { Serial.println(F("[CAN LOG] Capture already active.")); return false; }
-  if (!canLogQueue) { Serial.println(F("[CAN LOG] Logging queue unavailable.")); return false; }
-  if (sdOperationActive) { Serial.println(F("[CAN LOG] SD is busy; try again.")); return false; }
+uint32_t getCANLogMaxRecords() {
+  if (canLogMaxFileSizeBytes <= sizeof(CanLogFileHeader)) return 0;
+  return (canLogMaxFileSizeBytes - sizeof(CanLogFileHeader)) / sizeof(CanLogRecord);
+}
 
-  xQueueReset(canLogQueue); // discard any stale records from a prior stopped/failed session
+bool openNextCANLogFile() {
   char path[40];
   bool found = false;
-  for (uint32_t i = 1; i <= 99999; ++i) {
+  for (uint32_t i = canLogFileSequence + 1; i <= 99999; ++i) {
     snprintf(path, sizeof(path), "/diag/CAN_%05lu.BIN", (unsigned long)i);
     if (!SD.exists(path)) { canLogFileSequence = i; found = true; break; }
   }
-  if (!found) { Serial.println(F("[CAN LOG] No unused capture filename available.")); return false; }
+  if (!found) {
+    canLogWriteFailures++;
+    addEvent("ERROR", "CAN capture stopped: no unused capture filename available");
+    return false;
+  }
 
-  sdOperationActive = true;
   canLogFile = SD.open(path, FILE_WRITE);
   if (!canLogFile) {
-    sdOperationActive = false;
     canLogWriteFailures++;
-    addEvent("ERROR", "Could not create CAN capture file");
-    Serial.println(F("[CAN LOG] File creation failed."));
+    addEvent("ERROR", "CAN capture stopped: could not create next rotated file");
     return false;
   }
 
@@ -2621,15 +2627,49 @@ bool startCANLogging() {
   canLogFile.flush();
   if (written != sizeof(header)) {
     canLogFile.close();
-    sdOperationActive = false;
     canLogWriteFailures++;
-    addEvent("ERROR", "CAN capture header write failed");
-    Serial.println(F("[CAN LOG] Header write failed."));
+    addEvent("ERROR", "CAN capture stopped: next file header write failed");
     return false;
   }
+
   snprintf(canLogCurrentPath, sizeof(canLogCurrentPath), "%s", path);
   canLogFileOpen = true;
+  canLogCurrentFileRecords = 0;
+  canLogFilesCreated++;
+  return true;
+}
+
+bool setCANLogFileSizeMiB(uint32_t mib, bool persist) {
+  if (mib < CAN_LOG_MIN_FILE_SIZE_MIB || mib > CAN_LOG_MAX_FILE_SIZE_MIB) return false;
+  if (canLoggingActive || canLoggingStopping || canLogRotating || canLogFileOpen) return false;
+  uint32_t bytes = mib * 1024UL * 1024UL;
+  if (persist) {
+    if (!diagnosticPreferences.begin("diagcfg", false)) return false;
+    size_t saved = diagnosticPreferences.putUInt("canFileMiB", mib);
+    diagnosticPreferences.end();
+    if (saved == 0) return false;
+  }
+  canLogMaxFileSizeBytes = bytes;
+  return true;
+}
+
+bool startCANLogging() {
+  if (!sdReady) { Serial.println(F("[CAN LOG] SD card is not mounted.")); return false; }
+  if (canLoggingActive || canLogFileOpen) { Serial.println(F("[CAN LOG] Capture already active.")); return false; }
+  if (!canLogQueue) { Serial.println(F("[CAN LOG] Logging queue unavailable.")); return false; }
+  if (sdOperationActive) { Serial.println(F("[CAN LOG] SD is busy; try again.")); return false; }
+
+  xQueueReset(canLogQueue);
+  canLogFileSequence = 0;
+  canLogCurrentFileRecords = 0;
+  canLogRotationCount = 0;
+  sdOperationActive = true;
+  if (!openNextCANLogFile()) {
+    sdOperationActive = false;
+    return false;
+  }
   canLoggingStopping = false;
+  canLogRotating = false;
   canLogFramesQueued = 0;
   canLogFramesWritten = 0;
   canLogQueueDrops = 0;
@@ -2640,14 +2680,11 @@ bool startCANLogging() {
   canLogMaxWriteMs = 0;
   canLogLastBatchRecords = 0;
   canLogQueueHighWater = 0;
-  canLogLimitReached = false;
-  canLogLimitDiscardedFrames = 0;
-  canLogStartTimestampUs = (uint32_t)header.startTimestampUs;
+  canLogStartTimestampUs = (uint32_t)esp_timer_get_time();
   canLogLastFlushMs = millis();
   portENTER_CRITICAL(&canMux);
   canLoggingActive = true;
   portEXIT_CRITICAL(&canMux);
-  canLogFilesCreated++;
   sdOperationActive = false;
   refreshSDUsageInformation();
   addEvent("INFO", "CAN binary capture started");
@@ -2658,16 +2695,12 @@ bool startCANLogging() {
 void serviceCANLogger() {
   if (!canLogFileOpen || !canLogQueue || sdOperationActive) return;
 
-  // Once the final permitted record has been written, stop accepting frames,
-  // wait for any in-flight receive-task enqueue, account for and discard the
-  // excess queued records, then close the file cleanly.
-  if (canLogLimitReached || canLogFramesWritten >= CAN_LOG_MAX_RECORDS) {
-    canLogLimitReached = true;
-    portENTER_CRITICAL(&canMux);
-    canLoggingActive = false;
-    portEXIT_CRITICAL(&canMux);
-    canLoggingStopping = true;
-
+  // Rotate at a file boundary. Pause only the logger enqueue path while the
+  // current file is closed and the next header is created; queued records are
+  // deliberately retained and written to the new file after rotation. The
+  // receive task remains enabled, so no intentional capture gap is introduced.
+  if (canLogRotating) {
+    bool resumeAfterRotation = !canLoggingStopping;
     uint32_t waitStarted = millis();
     for (;;) {
       uint32_t inFlight;
@@ -2679,16 +2712,39 @@ void serviceCANLogger() {
       vTaskDelay(1);
     }
 
-    UBaseType_t queuedBeyondLimit = uxQueueMessagesWaiting(canLogQueue);
-    if (queuedBeyondLimit > 0) {
-      canLogLimitDiscardedFrames += queuedBeyondLimit;
+    sdOperationActive = true;
+    canLogFile.flush();
+    canLogFile.close();
+    canLogFileOpen = false;
+    bool opened = openNextCANLogFile();
+    sdOperationActive = false;
+    if (!opened) {
+      canLogQueueDrops += uxQueueMessagesWaiting(canLogQueue);
       xQueueReset(canLogQueue);
+      canLogRotating = false;
+      canLoggingStopping = false;
+      canLoggingActive = false;
+      addEvent("ERROR", "CAN capture stopped because file rotation failed");
+      return;
     }
-    stopCANLogging(true);
+    canLogRotationCount++;
+    canLogRotating = false;
+    if (resumeAfterRotation) {
+      addEvent("INFO", "CAN capture file rotated; logging continued");
+    } else {
+      canLoggingStopping = true;
+      addEvent("INFO", "CAN capture rotation completed for requested stop");
+    }
+    refreshSDUsageInformation();
     return;
   }
 
-  uint32_t recordsRemaining = CAN_LOG_MAX_RECORDS - canLogFramesWritten;
+  uint32_t maxRecordsPerFile = getCANLogMaxRecords();
+  if (canLogCurrentFileRecords >= maxRecordsPerFile) {
+    canLogRotating = true;
+    return;
+  }
+  uint32_t recordsRemaining = maxRecordsPerFile - canLogCurrentFileRecords;
   uint8_t batchLimit = recordsRemaining < CAN_LOG_BATCH_RECORDS
                            ? (uint8_t)recordsRemaining
                            : CAN_LOG_BATCH_RECORDS;
@@ -2719,16 +2775,13 @@ void serviceCANLogger() {
                    canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0);
   if (bytesWritten == bytesExpected) {
     canLogFramesWritten += count;
-    if (canLogFramesWritten >= CAN_LOG_MAX_RECORDS) {
-      canLogLimitReached = true;
-      portENTER_CRITICAL(&canMux);
-      canLoggingActive = false;
-      portEXIT_CRITICAL(&canMux);
-      canLoggingStopping = true;
-      addEvent("WARN", "CAN capture reached the maximum file size; finalizing");
-      recordAlwaysDiagnosticEvent(2, 0xC101,
-                                  "CAN capture file size limit reached",
-                                  canLogFramesWritten, CAN_LOG_MAX_FILE_SIZE_BYTES);
+    canLogCurrentFileRecords += count;
+    if (canLogCurrentFileRecords >= maxRecordsPerFile) {
+      canLogRotating = true;
+      addEvent("INFO", "CAN capture file size threshold reached; rotating");
+      recordAlwaysDiagnosticEvent(1, 0xC101,
+                                  "CAN capture file rotated at configured size",
+                                  canLogCurrentFileRecords, canLogMaxFileSizeBytes);
     }
   } else {
     canLogWriteFailures++;
@@ -2750,11 +2803,7 @@ void serviceCANLogger() {
   }
   sdOperationActive = false;
 
-  if (canLogLimitReached) {
-    // The next service pass performs the in-flight enqueue barrier and removes
-    // records that arrived after the final permitted record.
-    return;
-  }
+  if (canLogRotating) return;
   if (canLoggingStopping && uxQueueMessagesWaiting(canLogQueue) == 0) {
     stopCANLogging(true);
   }
@@ -2791,6 +2840,7 @@ bool stopCANLogging(bool reportResult) {
   canLogFile.close();
   canLogFileOpen = false;
   canLoggingStopping = false;
+  canLogRotating = false;
   sdOperationActive = false;
   refreshSDUsageInformation();
   addEvent("INFO", "CAN binary capture stopped and file closed");
@@ -2803,17 +2853,18 @@ bool stopCANLogging(bool reportResult) {
 
 void printCANLoggingStatus() {
   Serial.println(); Serial.println(F("CAN BINARY LOGGING")); Serial.println(F("------------------"));
-  Serial.print(F("State:                ")); Serial.println(canLoggingActive ? F("RECORDING") : (canLoggingStopping ? F("STOPPING / DRAINING") : F("STOPPED")));
+  Serial.print(F("State:                ")); Serial.println(canLogRotating ? F("ROTATING FILE") : (canLoggingActive ? F("RECORDING") : (canLoggingStopping ? F("STOPPING / DRAINING") : F("STOPPED"))));
   Serial.print(F("File:                 ")); Serial.println(canLogCurrentPath[0] ? canLogCurrentPath : "None");
   Serial.print(F("Format version:       ")); Serial.println(CAN_LOG_FORMAT_VERSION);
   Serial.print(F("Record size:          ")); Serial.print(sizeof(CanLogRecord)); Serial.println(F(" bytes"));
-  Serial.print(F("Maximum file size:    ")); Serial.print(CAN_LOG_MAX_FILE_SIZE_BYTES); Serial.println(F(" bytes"));
-  Serial.print(F("Maximum records:      ")); Serial.println(CAN_LOG_MAX_RECORDS);
+  Serial.print(F("File size limit:      ")); Serial.print(canLogMaxFileSizeBytes / (1024UL * 1024UL)); Serial.println(F(" MiB"));
+  Serial.print(F("Records per file:     ")); Serial.println(getCANLogMaxRecords());
+  Serial.print(F("Current file records: ")); Serial.println(canLogCurrentFileRecords);
   Serial.print(F("Current file size:    "));
-  Serial.print(sizeof(CanLogFileHeader) + (uint64_t)canLogFramesWritten * sizeof(CanLogRecord));
+  Serial.print(sizeof(CanLogFileHeader) + (uint64_t)canLogCurrentFileRecords * sizeof(CanLogRecord));
   Serial.println(F(" bytes"));
-  Serial.print(F("Size limit reached:   ")); Serial.println(canLogLimitReached ? F("YES") : F("NO"));
-  Serial.print(F("Frames beyond limit:  ")); Serial.println(canLogLimitDiscardedFrames);
+  Serial.print(F("Files created:        ")); Serial.println(canLogFilesCreated);
+  Serial.print(F("Rotations this run:   ")); Serial.println(canLogRotationCount);
   Serial.print(F("Frames queued:        ")); Serial.println(canLogFramesQueued);
   Serial.print(F("Frames written:       ")); Serial.println(canLogFramesWritten);
   Serial.print(F("Queue depth:          ")); Serial.println(canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0);
@@ -2829,17 +2880,17 @@ String makeCANLoggingJson() {
   String json = "{";
   json += "\"active\":" + String(canLoggingActive ? "true" : "false") + ",";
   json += "\"stopping\":" + String(canLoggingStopping ? "true" : "false") + ",";
+  json += "\"rotating\":" + String(canLogRotating ? "true" : "false") + ",";
   json += "\"fileOpen\":" + String(canLogFileOpen ? "true" : "false") + ",";
   json += "\"file\":\"" + jsonEscape(String(canLogCurrentPath)) + "\",";
   json += "\"formatVersion\":" + String(CAN_LOG_FORMAT_VERSION) + ",";
   json += "\"recordSize\":" + String(sizeof(CanLogRecord)) + ",";
-  json += "\"maxFileSizeBytes\":" + String(CAN_LOG_MAX_FILE_SIZE_BYTES) + ",";
-  json += "\"maxRecords\":" + String(CAN_LOG_MAX_RECORDS) + ",";
-  json += "\"currentFileSizeBytes\":" +
-          String((uint32_t)(sizeof(CanLogFileHeader) +
-                            (uint64_t)canLogFramesWritten * sizeof(CanLogRecord))) + ",";
-  json += "\"limitReached\":" + String(canLogLimitReached ? "true" : "false") + ",";
-  json += "\"limitDiscardedFrames\":" + String(canLogLimitDiscardedFrames) + ",";
+  json += "\"maxFileSizeBytes\":" + String(canLogMaxFileSizeBytes) + ",";
+  json += "\"maxRecords\":" + String(getCANLogMaxRecords()) + ",";
+  json += "\"currentFileRecords\":" + String(canLogCurrentFileRecords) + ",";
+  json += "\"currentFileSizeBytes\":" + String((uint32_t)(sizeof(CanLogFileHeader) + (uint64_t)canLogCurrentFileRecords * sizeof(CanLogRecord))) + ",";
+  json += "\"rotationCount\":" + String(canLogRotationCount) + ",";
+  json += "\"fileSizeMiB\":" + String(canLogMaxFileSizeBytes / (1024UL * 1024UL)) + ",";
   json += "\"framesQueued\":" + String(canLogFramesQueued) + ",";
   json += "\"framesWritten\":" + String(canLogFramesWritten) + ",";
   json += "\"queueDepth\":" + String(canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0) + ",";
@@ -3539,7 +3590,7 @@ void initializeSDCard() {
 }
 
 void remountSDCard() {
-  if (canLoggingActive || canLoggingStopping) {
+  if (canLoggingActive || canLoggingStopping || canLogRotating) {
     Serial.println(F("[SD] Remount refused while CAN capture is active or draining."));
     return;
   }
@@ -3616,7 +3667,7 @@ void refreshSDUsageInformation() {
 // -----------------------------------------------------------------------------
 
 bool runSDTest() {
-  if (canLoggingActive || canLoggingStopping) {
+  if (canLoggingActive || canLoggingStopping || canLogRotating) {
     Serial.println(F("[SD TEST] Refused while CAN capture is active or draining."));
     return false;
   }
@@ -3878,11 +3929,11 @@ bool startDiagnosticTest(const char *testId) {
 
   if (index == DIAG_TEST_SD) {
     // A deliberate resource conflict is not evidence of SD hardware failure.
-    if (canLoggingActive || canLoggingStopping || sdOperationActive || sdTestRunning) {
+    if (canLoggingActive || canLoggingStopping || canLogRotating || sdOperationActive || sdTestRunning) {
       snprintf(test.state, sizeof(test.state), "COMPLETE");
       snprintf(test.result, sizeof(test.result), "WARN");
       snprintf(test.detail, sizeof(test.detail), "%s",
-               (canLoggingActive || canLoggingStopping) ?
+               (canLoggingActive || canLoggingStopping || canLogRotating) ?
                "Not run: CAN capture is active or draining" :
                "Not run: another SD operation is active");
       test.durationMs = millis() - diagnosticTestStartedMs;
@@ -4075,6 +4126,7 @@ void configureWebServer() {
   server.on("/api/logging", HTTP_GET, handleCANLoggingStatus);
   server.on("/api/logging/start", HTTP_POST, handleCANLoggingStart);
   server.on("/api/logging/stop", HTTP_POST, handleCANLoggingStop);
+  server.on("/api/logging/config", HTTP_POST, handleCANLoggingConfig);
   server.on("/api/events", HTTP_GET, handleEvents);
   server.on("/api/http-errors", HTTP_GET, handleHttpErrors);
   server.on("/api/loop-events", HTTP_GET, handleLoopEvents);
@@ -4214,6 +4266,18 @@ void handleCANLoggingStop() {
   recordHttp("POST", "/api/logging/stop", started, ok ? 200 : 409);
 }
 
+void handleCANLoggingConfig() {
+  uint32_t started = micros();
+  uint32_t mib = (uint32_t)server.arg("fileSizeMiB").toInt();
+  bool ok = setCANLogFileSizeMiB(mib, true);
+  String response = makeCANLoggingJson();
+  if (!ok) {
+    response = "{\"error\":\"File size must be 1-64 MiB; configuration can only change while capture is stopped.\"}";
+  }
+  sendHttpResponse(ok ? 200 : 409, "application/json", response);
+  recordHttp("POST", "/api/logging/config", started, ok ? 200 : 409);
+}
+
 void handleEvents() {
   uint32_t startUs = micros();
   httpEventsRequests++;
@@ -4324,7 +4388,7 @@ void handleVerboseResume() {
 
 void handleVerboseDownload() {
   uint32_t started = micros();
-  if (canLoggingActive || canLoggingStopping) {
+  if (canLoggingActive || canLoggingStopping || canLogRotating) {
     sendHttpResponse(409, "application/json",
                      "{\"error\":\"Stop CAN capture before downloading verbose diagnostics.\"}");
     recordHttp("GET", "/download-verbose", started, 409);
@@ -5087,10 +5151,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
   <div class="row"><span>Queue depth / high-water</span><span class="value" id="logQueue">--</span></div>
   <div class="row"><span>Dropped / write failures</span><span class="value" id="logDrops">--</span></div>
   <div class="row"><span>Last / max write</span><span class="value" id="logTiming">--</span></div>
+  <div class="row"><label for="logFileSizeMiB">Maximum file size (MiB, 1-64)</label><input id="logFileSizeMiB" type="number" min="1" max="64" step="1" value="8"></div>
+  <button class="secondary" onclick="saveLogFileSize()">Save file size limit</button>
   <button onclick="startCapture()">Start new capture</button>
   <button class="secondary" onclick="stopCapture()">Stop capture</button>
   <button class="secondary" onclick="refreshLogging()">Refresh capture status</button>
-  <p class="small muted">Binary format V1. Files are stored in /diag as CAN_XXXXX.BIN. Download for offline decoding; browser preview is not applicable.</p>
+  <p class="small muted">Binary format V1. Files are stored in /diag as sequential CAN_XXXXX.BIN files. Capture automatically rotates to a new file at the configured size and continues logging. Change the limit only while capture is stopped. Download files for offline decoding; browser preview is not applicable.</p>
 </section>
 
 <section class="card">
@@ -5275,17 +5341,26 @@ async function requestReset(){
 async function refreshLogging(){
   try{const s=await fetchJson('/api/logging');
     const wasPaused=captureAccessPaused;
-    captureAccessPaused=!!(s.active||s.stopping);
+    captureAccessPaused=!!(s.active||s.stopping||s.rotating);
     if(captureAccessPaused) showCaptureFilePause();
     else if(wasPaused) refreshFiles();
-    setText('logState',s.active?'RECORDING':(s.stopping?'STOPPING / DRAINING':(s.limitReached?'LIMIT REACHED / FINALIZED':'STOPPED')));
+    setText('logState',s.rotating?'ROTATING FILE':(s.active?'RECORDING':(s.stopping?'STOPPING / DRAINING':'STOPPED')));
     setText('logFile',s.file||'None');
-    setText('logFrames',s.framesQueued+' / '+s.framesWritten+' (max '+s.maxRecords+')');
+    setText('logFrames',s.framesQueued+' / '+s.framesWritten+' total; '+s.currentFileRecords+' / '+s.maxRecords+' this file');
+    const sizeInput=document.getElementById('logFileSizeMiB');if(sizeInput && document.activeElement!==sizeInput)sizeInput.value=s.fileSizeMiB;
     setText('logQueue',s.queueDepth+' / '+s.queueHighWater);
     setText('logDrops',s.queueDrops+' / '+s.writeFailures);
-    setText('logTiming',s.lastWriteMs+' / '+s.maxWriteMs+' ms; file '+s.currentFileSizeBytes+' / '+s.maxFileSizeBytes+' bytes');
+    setText('logTiming',s.lastWriteMs+' / '+s.maxWriteMs+' ms; file '+s.currentFileSizeBytes+' / '+s.maxFileSizeBytes+' bytes; rotations '+s.rotationCount);
   }catch(e){setText('logState','Unavailable: '+e.message);}
 }
+async function saveLogFileSize(){
+  const input=document.getElementById('logFileSizeMiB');
+  const mib=Number(input.value);
+  if(!Number.isInteger(mib)||mib<1||mib>64){setText('message','File size must be a whole number from 1 to 64 MiB.');return;}
+  try{const r=await fetch('/api/logging/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'fileSizeMiB='+encodeURIComponent(mib)});const s=await r.json();if(!r.ok)throw new Error(s.error||('HTTP '+r.status));setText('message','File rotation limit saved: '+s.fileSizeMiB+' MiB. Applies to the next capture.');refreshLogging();}
+  catch(e){setText('message','Could not save file size: '+e.message);}
+}
+
 async function startCapture(){
   if(!confirm('Start a new CAN capture file on the SD card?'))return;
   try{const r=await fetch('/api/logging/start',{method:'POST'});const s=await r.json();if(!r.ok)throw new Error('HTTP '+r.status);captureAccessPaused=true;showCaptureFilePause();setText('message','Capture started: '+s.file);refreshLogging();}
@@ -5708,6 +5783,15 @@ void processSerialCommand(char *command) {
     }
   } else if (!strcmp(command, "log status")) {
     printCANLoggingStatus();
+  } else if (!strcmp(command, "log size")) {
+    Serial.printf("[CAN LOG] File rotation limit: %lu MiB (valid range %u-%u MiB).\n", (unsigned long)(canLogMaxFileSizeBytes / (1024UL * 1024UL)), CAN_LOG_MIN_FILE_SIZE_MIB, CAN_LOG_MAX_FILE_SIZE_MIB);
+  } else if (!strncmp(command, "log size ", 9)) {
+    uint32_t mib = (uint32_t)strtoul(command + 9, nullptr, 10);
+    if (!setCANLogFileSizeMiB(mib, true)) {
+      Serial.printf("[CAN LOG] Cannot set size. Use %u-%u MiB and stop capture first.\n", CAN_LOG_MIN_FILE_SIZE_MIB, CAN_LOG_MAX_FILE_SIZE_MIB);
+    } else {
+      Serial.printf("[CAN LOG] File rotation limit saved: %lu MiB. Applies to next capture.\n", (unsigned long)mib);
+    }
   } else if (!strcmp(command, "log start")) {
     startCANLogging();
   } else if (!strcmp(command, "log stop")) {
@@ -5826,6 +5910,8 @@ void printHelp() {
   Serial.println(F("log start                    Start a new binary CAN capture"));
   Serial.println(F("log stop                     Stop, drain, and close capture"));
   Serial.println(F("log status                   Show CAN logging counters"));
+  Serial.println(F("log size                     Show per-file rotation limit"));
+  Serial.println(F("log size <MiB>               Set/persist per-file limit (1-64 MiB; stopped only)"));
   Serial.println(F("sdtest                       Run SD write/append/readback test"));
   Serial.println(F("sd remount                    Unmount, remount, and verify the SD card"));
   Serial.println(F("reset                        Finalize active capture, then restart"));
