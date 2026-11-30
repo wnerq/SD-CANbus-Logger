@@ -1,10 +1,19 @@
 /*
   SD-CANbus-Logger.ino
-  Firmware: V14
+  Firmware: V15
 
   Project: SD-CANbus-Logger
   Target: ESP32-D0WD-V3-based CAN logger hardware
   Framework target: Arduino-ESP32 3.3.x / ESP-IDF 5.x
+
+  V15 purpose:
+    - Preserve V14 CAN logging, rotation, file management, and settings behavior.
+    - Stream SD and verbose downloads in bounded chunks while cooperatively
+      servicing serial input and time-sensitive subsystem maintenance.
+    - Queue serial commands received during transfers and acknowledge the
+      blocking resource; execute them after the transfer releases its locks.
+    - Instrument and manage HTTP server and mDNS lifecycle independently.
+    - Reinitialize mDNS when the active Wi-Fi interface set changes.
 
   V14 purpose:
     - Preserve V13 configurable, persistent binary CAN capture-file rotation.
@@ -89,6 +98,8 @@
     head <path> [lines]
     tail <path> [lines]
     wifi status
+    web status|restart
+    mdns status|restart
     wifi connect [SSID|PASSWORD]
     wifi scan
     wifi disconnect
@@ -130,7 +141,7 @@
     /api/faults       Active faults and recent fault/recovery events
     /api/files         List files in an approved SD directory
     /api/file          View an SD file as text
-    /download          Download an SD file
+    /download          Download an SD file (cooperative 4 KiB chunks)
     /api/reset         Request a controlled software restart
     /api/test         Run SD write/append/readback verification
     /api/client-error Browser-side fetch error telemetry
@@ -166,7 +177,7 @@
 // -----------------------------------------------------------------------------
 
 static const char PROJECT_NAME[] = "SD-CANbus-Logger";
-static const char FIRMWARE_VERSION[] = "V14";
+static const char FIRMWARE_VERSION[] = "V15";
 static const char BUILD_LABEL[] = __DATE__ " " __TIME__;
 
 static const char WIFI_AP_SSID[] = "SD-CANbus-Logger";
@@ -604,6 +615,37 @@ bool wifiStaConnecting = false;
 bool wifiStaManuallyDisconnected = false;
 bool mdnsStarted = false;
 bool wifiScanInProgress = false;
+bool webServerStarted = false;
+bool webTransferActive = false;
+char webTransferName[32] = "none";
+uint32_t webTransferStartedMs = 0;
+uint32_t webTransferStartedUs = 0;
+uint32_t webTransferDurationCurrentLoopUs = 0;
+uint32_t webTransferDurationPreviousLoopUs = 0;
+uint32_t webTransferCount = 0;
+uint32_t webTransferFailures = 0;
+uint32_t webTransferLastDurationMs = 0;
+uint32_t webServerRestartCount = 0;
+uint32_t mdnsStartAttempts = 0;
+uint32_t mdnsStartSuccesses = 0;
+uint32_t mdnsStartFailures = 0;
+uint32_t mdnsRestartCount = 0;
+int8_t mdnsLastInterfaceMask = -1;
+char mdnsLastResult[64] = "not attempted";
+char mdnsLastRestartReason[48] = "startup";
+uint32_t mdnsLastSuccessMs = 0;
+
+// Commands received during a synchronous HTTP transfer are acknowledged and
+// retained in a bounded FIFO. They execute after the transfer releases its
+// SD/network resource locks.
+static const uint8_t SERIAL_DEFERRED_QUEUE_LENGTH = 8;
+char serialDeferredQueue[SERIAL_DEFERRED_QUEUE_LENGTH][160];
+uint8_t serialDeferredHead = 0;
+uint8_t serialDeferredTail = 0;
+uint8_t serialDeferredCount = 0;
+uint32_t serialDeferredAccepted = 0;
+uint32_t serialDeferredRejected = 0;
+uint32_t serialDeferredExecuted = 0;
 
 bool sdReady = false;
 bool sdTestPassed = false;
@@ -858,6 +900,12 @@ void startWiFi();
 void startStationConnection(const String &ssid, const String &password, bool saveCredentials);
 void updateWiFiState();
 void startMDNSIfNeeded();
+void restartMDNS(const char *reason);
+void printMDNSStatus();
+void printWebStatus();
+void restartWebServer();
+void serviceCooperativeTransfer();
+bool streamFileCooperatively(File &file, const char *contentType, size_t expectedBytes);
 void printWiFiStatus();
 void startWiFiScan();
 void serviceWiFiScan();
@@ -916,6 +964,7 @@ String makeFaultsJson();
 String htmlPage();
 
 void serviceSerial();
+bool enqueueDeferredSerialCommand(const char *command);
 void processSerialCommand(char *command);
 void printHelp();
 void printStatus();
@@ -997,6 +1046,7 @@ WiFi.onEvent(
 
   configureWebServer();
   server.begin();
+  webServerStarted = true;
   addEvent("INFO", "HTTP server started");
   captureBootCheckpoint("HTTP started");
 
@@ -1028,6 +1078,14 @@ void loop() {
 
   if (loopPreviousStartUs != 0) {
     loopLastGapUs = loopStartUs - loopPreviousStartUs;
+    // A synchronous WebServer transfer is cooperatively serviced in chunks.
+    // Exclude its elapsed time from the unserviced-loop-gap metric and report
+    // transfer duration separately.
+    if (webTransferDurationPreviousLoopUs > 0) {
+      loopLastGapUs = loopLastGapUs > webTransferDurationPreviousLoopUs
+                        ? loopLastGapUs - webTransferDurationPreviousLoopUs : 0;
+      webTransferDurationPreviousLoopUs = 0;
+    }
     if (loopLastGapUs > loopMaxGapUs) loopMaxGapUs = loopLastGapUs;
 
     // At this point loopLastDurationUs belongs to the preceding loop, so the
@@ -1070,7 +1128,11 @@ void loop() {
 
   delay(2);
 
-  loopLastDurationUs = micros() - loopStartUs;
+  uint32_t rawLoopDurationUs = micros() - loopStartUs;
+  loopLastDurationUs = rawLoopDurationUs > webTransferDurationCurrentLoopUs
+                         ? rawLoopDurationUs - webTransferDurationCurrentLoopUs : 0;
+  webTransferDurationPreviousLoopUs = webTransferDurationCurrentLoopUs;
+  webTransferDurationCurrentLoopUs = 0;
   if (loopLastDurationUs > loopMaxDurationUs) {
     loopMaxDurationUs = loopLastDurationUs;
   }
@@ -1221,7 +1283,7 @@ const char *diagnosticRecordDetail(const DiagnosticRecord &record) {
       default: return "stopped";
     }
   }
-  if (record.recordId == DIAG_ID_BOOT) return "firmware V11 boot/enable marker";
+  if (record.recordId == DIAG_ID_BOOT) return "firmware boot/enable marker";
   return "";
 }
 
@@ -2360,11 +2422,11 @@ void handleFileView() {
   filename.replace("\"", "_"); filename.replace("\r", "_"); filename.replace("\n", "_");
   server.sendHeader("Content-Disposition", "inline; filename=\"" + filename + "\"");
   size_t expected = file.size();
-  size_t sent = server.streamFile(file, "text/plain; charset=utf-8");
+  bool transferOk = streamFileCooperatively(file, "text/plain; charset=utf-8", expected);
   file.close();
   sdOperationActive = false;
-  if (sent != expected) sdFileOperationFailures++;
-  recordHttp("GET", "/api/file", started, sent == expected ? 200 : 500);
+  if (!transferOk) sdFileOperationFailures++;
+  recordHttp("GET", "/api/file", started, transferOk ? 200 : 500);
 }
 
 void handleFileDownload() {
@@ -2406,11 +2468,11 @@ void handleFileDownload() {
     recordHttp("GET", "/download", started, 413);
     return;
   }
-  size_t sent = server.streamFile(file, "application/octet-stream");
+  bool transferOk = streamFileCooperatively(file, "application/octet-stream", expected);
   file.close();
   sdOperationActive = false;
-  if (sent != expected) sdFileOperationFailures++;
-  recordHttp("GET", "/download", started, sent == expected ? 200 : 500);
+  if (!transferOk) sdFileOperationFailures++;
+  recordHttp("GET", "/download", started, transferOk ? 200 : 500);
 }
 
 void flushPendingFaultEvents(uint32_t timeoutMs) {
@@ -3446,25 +3508,159 @@ void updateWiFiState() {
 }
 
 void startMDNSIfNeeded() {
-  if (mdnsStarted) return;
-  if (!wifiApStarted && !wifiStaConnected) return;
+  // Track the interfaces that are actually available. V14 could initialize
+  // mDNS while only the AP existed, then leave it untouched after STA joined.
+  const int8_t interfaceMask = (wifiApStarted ? 1 : 0) | (wifiStaConnected ? 2 : 0);
+  if (mdnsLastInterfaceMask != interfaceMask) {
+    if (mdnsStarted) {
+      MDNS.end();
+      mdnsStarted = false;
+      mdnsRestartCount++;
+      addEvent("INFO", "mDNS stopped for Wi-Fi interface change");
+    }
+    mdnsLastInterfaceMask = interfaceMask;
+    lastMdnsAttemptMs = 0;
+    snprintf(mdnsLastRestartReason, sizeof(mdnsLastRestartReason), "Wi-Fi interface change");
+  }
 
+  if (interfaceMask == 0 || mdnsStarted) return;
   if (lastMdnsAttemptMs != 0 &&
-      millis() - lastMdnsAttemptMs < MDNS_RETRY_INTERVAL_MS) return;
+      (uint32_t)(millis() - lastMdnsAttemptMs) < MDNS_RETRY_INTERVAL_MS) return;
 
   lastMdnsAttemptMs = millis();
-
+  mdnsStartAttempts++;
   if (MDNS.begin(MDNS_HOSTNAME)) {
     MDNS.addService("http", "tcp", 80);
     mdnsStarted = true;
+    mdnsStartSuccesses++;
+    mdnsLastSuccessMs = millis();
+    snprintf(mdnsLastResult, sizeof(mdnsLastResult), "started; HTTP service advertised");
     addEvent("INFO", "mDNS responder started");
     Serial.print(F("[mDNS] Available as http://"));
     Serial.print(MDNS_HOSTNAME);
     Serial.println(F(".local/"));
   } else {
+    mdnsStartFailures++;
+    snprintf(mdnsLastResult, sizeof(mdnsLastResult), "MDNS.begin returned false");
     addEvent("WARN", "mDNS start failed; retry scheduled");
-    Serial.println(F("[mDNS] Start failed; will retry."));
+    Serial.println(F("[mDNS] Start failed; retry scheduled."));
   }
+}
+
+void restartMDNS(const char *reason) {
+  if (mdnsStarted) MDNS.end();
+  mdnsStarted = false;
+  mdnsRestartCount++;
+  lastMdnsAttemptMs = 0;
+  snprintf(mdnsLastRestartReason, sizeof(mdnsLastRestartReason), "%s",
+           reason ? reason : "manual restart");
+  snprintf(mdnsLastResult, sizeof(mdnsLastResult), "restart requested");
+  addEvent("INFO", "mDNS responder restart requested");
+  startMDNSIfNeeded();
+}
+
+void printMDNSStatus() {
+  int8_t mask = (wifiApStarted ? 1 : 0) | (wifiStaConnected ? 2 : 0);
+  Serial.println();
+  Serial.println(F("mDNS STATUS"));
+  Serial.println(F("-----------"));
+  Serial.printf("Hostname:             %s.local\n", MDNS_HOSTNAME);
+  Serial.printf("Responder:            %s\n", mdnsStarted ? "RUNNING" : "NOT RUNNING");
+  Serial.printf("HTTP service:         %s\n", mdnsStarted ? "_http._tcp / 80" : "NOT ADVERTISED");
+  Serial.printf("AP interface:         %s (%s)\n", wifiApStarted ? "UP" : "DOWN", WiFi.softAPIP().toString().c_str());
+  Serial.printf("STA interface:        %s (%s)\n", wifiStaConnected ? "UP" : "DOWN", wifiStaConnected ? WiFi.localIP().toString().c_str() : "0.0.0.0");
+  Serial.printf("Interface mask:       %d (AP=1, STA=2)\n", (int)mask);
+  Serial.printf("Start attempts:       %lu\n", (unsigned long)mdnsStartAttempts);
+  Serial.printf("Start successes:      %lu\n", (unsigned long)mdnsStartSuccesses);
+  Serial.printf("Start failures:       %lu\n", (unsigned long)mdnsStartFailures);
+  Serial.printf("Restarts:             %lu\n", (unsigned long)mdnsRestartCount);
+  Serial.printf("Last result:          %s\n", mdnsLastResult);
+  Serial.printf("Last restart reason:  %s\n", mdnsLastRestartReason);
+  Serial.printf("Last success uptime:  %lu ms\n", (unsigned long)mdnsLastSuccessMs);
+  Serial.println();
+}
+
+void printWebStatus() {
+  Serial.println();
+  Serial.println(F("WEB SERVER STATUS"));
+  Serial.println(F("-----------------"));
+  Serial.printf("HTTP server:          %s\n", webServerStarted ? "RUNNING" : "STOPPED");
+  Serial.printf("Port:                 80\n");
+  Serial.printf("Requests:             %lu\n", (unsigned long)httpRequests);
+  Serial.printf("Last route/status:    %s / %u\n", httpLastRoute, httpLastStatusCode);
+  Serial.printf("Last/max handler:     %lu / %lu us\n", (unsigned long)httpLastDurationUs, (unsigned long)httpMaxDurationUs);
+  Serial.printf("Transfer active:      %s\n", webTransferActive ? "YES" : "NO");
+  Serial.printf("Transfer:             %s\n", webTransferName);
+  Serial.printf("Transfers/failures:   %lu / %lu\n", (unsigned long)webTransferCount, (unsigned long)webTransferFailures);
+  Serial.printf("Last transfer time:   %lu ms\n", (unsigned long)webTransferLastDurationMs);
+  Serial.printf("Server restarts:      %lu\n", (unsigned long)webServerRestartCount);
+  Serial.printf("Deferred serial cmds: %u queued; %lu accepted; %lu rejected; %lu executed\n",
+                serialDeferredCount, (unsigned long)serialDeferredAccepted,
+                (unsigned long)serialDeferredRejected, (unsigned long)serialDeferredExecuted);
+  Serial.println();
+}
+
+void restartWebServer() {
+  if (webTransferActive) {
+    Serial.println(F("[WEB] Restart deferred: an HTTP transfer is active."));
+    return;
+  }
+  server.stop();
+  webServerStarted = false;
+  delay(5);
+  server.begin();
+  webServerStarted = true;
+  webServerRestartCount++;
+  addEvent("INFO", "HTTP server restarted by operator");
+  Serial.println(F("[WEB] HTTP server restarted; Wi-Fi, mDNS, SD, and CAN were not restarted."));
+}
+
+void serviceCooperativeTransfer() {
+  // Arduino WebServer still owns this request synchronously; this is cooperative
+  // chunking, not a second concurrent HTTP worker. Servicing bounded operations
+  // between chunks prevents serial and subsystem-maintenance starvation.
+  serviceSerial();
+  updateWiFiState();
+  serviceWiFiScan();
+  updateCANState();
+  startMDNSIfNeeded();
+  serviceFaultLog();
+  serviceDiagnosticCapture();
+  serviceDiagnosticTests();
+  updateLed();
+  delay(1);
+}
+
+bool streamFileCooperatively(File &file, const char *contentType, size_t expectedBytes) {
+  static const size_t CHUNK_BYTES = 4096;
+  uint8_t buffer[CHUNK_BYTES];
+  size_t totalSent = 0;
+  webTransferActive = true;
+  webTransferStartedMs = millis();
+  webTransferStartedUs = micros();
+  snprintf(webTransferName, sizeof(webTransferName), "SD file transfer");
+  webTransferCount++;
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, contentType, "");
+
+  NetworkClient &client = server.client();
+  while (file.available() && client.connected()) {
+    size_t count = file.read(buffer, sizeof(buffer));
+    if (count == 0) break;
+    server.sendContent((const char *)buffer, count);
+    totalSent += count;
+    serviceCooperativeTransfer();
+  }
+  server.sendContent(""); // Terminate the HTTP chunked response.
+
+  bool complete = (totalSent == expectedBytes);
+  if (!complete) webTransferFailures++;
+  webTransferLastDurationMs = millis() - webTransferStartedMs;
+  webTransferDurationCurrentLoopUs += micros() - webTransferStartedUs;
+  webTransferActive = false;
+  snprintf(webTransferName, sizeof(webTransferName), "none");
+  return complete;
 }
 
 void startWiFiScan() {
@@ -3585,6 +3781,7 @@ void printWiFiStatus() {
   Serial.println(lastStaDisconnectReason);
   Serial.print(F("mDNS:                 "));
   Serial.println(mdnsStarted ? F("RUNNING") : F("NOT RUNNING"));
+  Serial.print(F("mDNS attempts/fails:  ")); Serial.print(mdnsStartAttempts); Serial.print(F(" / ")); Serial.println(mdnsStartFailures);
   Serial.print(F("Hostname:             http://"));
   Serial.print(MDNS_HOSTNAME);
   Serial.println(F(".local/"));
@@ -4447,6 +4644,11 @@ void handleVerboseDownload() {
   snapshotCount = diagnosticRecordCount;
   portEXIT_CRITICAL(&diagnosticMux);
 
+  webTransferActive = true;
+  webTransferStartedMs = millis();
+  webTransferStartedUs = micros();
+  snprintf(webTransferName, sizeof(webTransferName), "verbose diagnostics");
+  webTransferCount++;
   server.sendHeader("Content-Disposition", "attachment; filename=DIAG_VERBOSE.csv");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/csv", "");
@@ -4456,12 +4658,16 @@ void handleVerboseDownload() {
            (unsigned)DIAG_RECORD_FORMAT_VERSION, (unsigned)sizeof(DiagnosticRecord),
            (unsigned long)faultBootId);
   server.sendContent(metadata);
+  serviceCooperativeTransfer();
   server.sendContent("timestamp_us,record_id,name,type,value,context,flags,detail\r\n");
+  serviceCooperativeTransfer();
 
   String chunk;
   chunk.reserve(768);
+  bool transferComplete = true;
   uint16_t first = (snapshotHead + DIAG_RECORD_CAPACITY - snapshotCount) % DIAG_RECORD_CAPACITY;
   for (uint16_t i = 0; i < snapshotCount; i++) {
+    if (!server.client().connected()) { transferComplete = false; break; }
     DiagnosticRecord record;
     portENTER_CRITICAL(&diagnosticMux);
     record = diagnosticRecords[(first + i) % DIAG_RECORD_CAPACITY];
@@ -4481,11 +4687,20 @@ void handleVerboseDownload() {
     if (chunk.length() >= 640) {
       server.sendContent(chunk);
       chunk = "";
+      serviceCooperativeTransfer();
     }
   }
-  if (chunk.length()) server.sendContent(chunk);
+  if (chunk.length()) {
+    server.sendContent(chunk);
+    serviceCooperativeTransfer();
+  }
   server.sendContent("");
-  recordHttp("GET", "/download-verbose", started, 200);
+  if (!transferComplete) webTransferFailures++;
+  webTransferLastDurationMs = millis() - webTransferStartedMs;
+  webTransferDurationCurrentLoopUs += micros() - webTransferStartedUs;
+  webTransferActive = false;
+  snprintf(webTransferName, sizeof(webTransferName), "none");
+  recordHttp("GET", "/download-verbose", started, transferComplete ? 200 : 500);
 }
 
 // -----------------------------------------------------------------------------
@@ -4776,6 +4991,18 @@ String makeStatusJson(StatusJsonTimings *timings) {
   json += "\"mdnsStarted\":";
   json += (mdnsStarted ? "true" : "false");
   json += ",\"mdnsHostname\":\"" + String(MDNS_HOSTNAME) + ".local\",";
+  json += "\"mdnsStartAttempts\":" + String(mdnsStartAttempts) + ",";
+  json += "\"mdnsStartSuccesses\":" + String(mdnsStartSuccesses) + ",";
+  json += "\"mdnsStartFailures\":" + String(mdnsStartFailures) + ",";
+  json += "\"mdnsRestarts\":" + String(mdnsRestartCount) + ",";
+  json += "\"mdnsLastResult\":\"" + jsonEscape(String(mdnsLastResult)) + "\",";
+  json += "\"mdnsLastRestartReason\":\"" + jsonEscape(String(mdnsLastRestartReason)) + "\",";
+  json += "\"webServerStarted\":" + String(webServerStarted ? "true" : "false") + ",";
+  json += "\"webTransferActive\":" + String(webTransferActive ? "true" : "false") + ",";
+  json += "\"webTransferLastDurationMs\":" + String(webTransferLastDurationMs) + ",";
+  json += "\"webTransferCount\":" + String(webTransferCount) + ",";
+  json += "\"webTransferFailures\":" + String(webTransferFailures) + ",";
+  json += "\"serialDeferredCount\":" + String(serialDeferredCount) + ",";
   if (timings) timings->wifiUs = micros() - phaseStartUs;
   phaseStartUs = micros();
 
@@ -5734,23 +5961,54 @@ setInterval(refreshActivePage,5000);
 // Serial command interface
 // -----------------------------------------------------------------------------
 
+bool enqueueDeferredSerialCommand(const char *command) {
+  if (serialDeferredCount >= SERIAL_DEFERRED_QUEUE_LENGTH) {
+    serialDeferredRejected++;
+    Serial.println(F("[SERIAL] Deferred-command queue full; command rejected."));
+    return false;
+  }
+  snprintf(serialDeferredQueue[serialDeferredHead], sizeof(serialDeferredQueue[0]), "%s", command);
+  serialDeferredHead = (serialDeferredHead + 1) % SERIAL_DEFERRED_QUEUE_LENGTH;
+  serialDeferredCount++;
+  serialDeferredAccepted++;
+  printCommandEcho(command);
+  Serial.print(F("[SERIAL] Command queued; waiting for "));
+  Serial.print(webTransferActive ? webTransferName : "SD operation");
+  Serial.println(F(" to release resources."));
+  return true;
+}
+
 void serviceSerial() {
+  const bool resourcesBusy = webTransferActive || sdOperationActive;
+  if (!resourcesBusy && serialDeferredCount > 0) {
+    char deferred[160];
+    snprintf(deferred, sizeof(deferred), "%s", serialDeferredQueue[serialDeferredTail]);
+    serialDeferredTail = (serialDeferredTail + 1) % SERIAL_DEFERRED_QUEUE_LENGTH;
+    serialDeferredCount--;
+    Serial.print(F("[SERIAL] Executing queued command: "));
+    Serial.println(deferred);
+    processSerialCommand(deferred);
+    serialDeferredExecuted++;
+  }
+
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
-
     if (c == '\r') continue;
 
     if (c == '\n') {
       if (!serialCommandOverflow) {
         serialCommandBuffer[serialCommandLength] = '\0';
         if (serialCommandLength > 0) {
-          printCommandEcho(serialCommandBuffer);
-          processSerialCommand(serialCommandBuffer);
+          if (webTransferActive || sdOperationActive) {
+            enqueueDeferredSerialCommand(serialCommandBuffer);
+          } else {
+            printCommandEcho(serialCommandBuffer);
+            processSerialCommand(serialCommandBuffer);
+          }
         }
       } else {
         Serial.println(F("[SERIAL] Command too long; discarded."));
       }
-
       serialCommandLength = 0;
       serialCommandOverflow = false;
       continue;
@@ -5913,6 +6171,15 @@ void processSerialCommand(char *command) {
     uint16_t lines = 10;
     if (space) { *space = '\0'; lines = (uint16_t)constrain(atoi(space + 1), 1, 50); }
     printSDFile(path, "tail", lines);
+  } else if (!strcmp(command, "web status")) {
+    printWebStatus();
+  } else if (!strcmp(command, "web restart")) {
+    restartWebServer();
+  } else if (!strcmp(command, "mdns status")) {
+    printMDNSStatus();
+  } else if (!strcmp(command, "mdns restart")) {
+    restartMDNS("manual serial command");
+    printMDNSStatus();
   } else if (!strcmp(command, "wifi status")) {
     printWiFiStatus();
   } else if (!strcmp(command, "wifi connect")) {
@@ -6006,6 +6273,10 @@ void printHelp() {
   Serial.println(F("head <path> [lines]          Display first N lines (default 10)"));
   Serial.println(F("tail <path> [lines]          Display last N lines (default 10)"));
   Serial.println(F("wifi status                  Show AP and infrastructure status"));
+  Serial.println(F("web status                   Show HTTP server and transfer status"));
+  Serial.println(F("web restart                  Restart HTTP server only"));
+  Serial.println(F("mdns status                  Show mDNS state and lifecycle counters"));
+  Serial.println(F("mdns restart                 Restart mDNS without rebooting"));
   Serial.println(F("wifi connect                  Reconnect using saved credentials"));
   Serial.println(F("wifi connect SSID|PASSWORD   Save credentials and connect"));
   Serial.println(F("wifi scan                     Scan nearby networks (asynchronous)"));
@@ -6088,6 +6359,9 @@ void printStatus() {
   Serial.print(F("Last handler:         ")); Serial.print(httpLastDurationUs); Serial.print(F(" us - ")); Serial.print(httpLastRoute); Serial.print(F(" / ")); Serial.println(httpLastStatusCode);
   Serial.print(F("Max handler:          ")); Serial.print(httpMaxDurationUs); Serial.print(F(" us - ")); Serial.print(httpMaxRoute); Serial.print(F(" / ")); Serial.println(httpMaxStatusCode);
   Serial.print(F("HTTP error history:   ")); Serial.print(httpErrorCount); Serial.print(F(" retained; ")); Serial.println(httpErrorResponses);
+  Serial.print(F("HTTP server state:    ")); Serial.println(webServerStarted ? F("RUNNING") : F("STOPPED"));
+  Serial.print(F("Transfer active/time: ")); Serial.print(webTransferActive ? F("YES") : F("NO")); Serial.print(F(" / ")); Serial.print(webTransferLastDurationMs); Serial.println(F(" ms"));
+  Serial.print(F("Deferred serial cmds: ")); Serial.print(serialDeferredCount); Serial.print(F(" queued; ")); Serial.print(serialDeferredAccepted); Serial.print(F(" accepted; ")); Serial.println(serialDeferredRejected);
 
   Serial.println();
   Serial.println(F("MAIN LOOP"));
