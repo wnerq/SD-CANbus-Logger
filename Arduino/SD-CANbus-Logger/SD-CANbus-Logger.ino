@@ -1,10 +1,15 @@
 /*
   SD-CANbus-Logger.ino
-  Firmware: V10
+  Firmware: V11
 
   Project: SD-CANbus-Logger
   Target: ESP32-D0WD-V3-based CAN logger hardware
   Framework target: Arduino-ESP32 3.3.x / ESP-IDF 5.x
+
+  V11 purpose:
+    - Add independent always-on diagnostic event history and SD snapshot capture.
+    - Add manual browser capture and automatic threshold/fault-triggered capture.
+    - Write diagnostic snapshots incrementally when CAN logging is stopped.
 
   V10 purpose:
     - Release the diagnostic test lock after LED operator confirmation.
@@ -67,6 +72,7 @@
     diag confirm pass|fail
     verbose status|on|off|freeze|resume|clear
     verbose interval <ms>
+    diag capture
     diag threshold [ms]
     sdtest
     sd remount
@@ -110,6 +116,8 @@
     /api/diagnostics/status  Hardware diagnostic test results (explicit status route)
     /api/diagnostics/run  Start a hardware diagnostic (POST test=<id>)
     /api/diagnostics/confirm Confirm LED visual test (POST result=pass|fail)
+    /api/diag-capture POST request diagnostic snapshot to SD
+    /api/diag-capture/status Diagnostic snapshot capture status
     /api/verbose      Verbose recorder status and controls
     /download-verbose Download RAM diagnostic records as CSV
     /api/faults       Active faults and recent fault/recovery events
@@ -151,7 +159,7 @@
 // -----------------------------------------------------------------------------
 
 static const char PROJECT_NAME[] = "SD-CANbus-Logger";
-static const char FIRMWARE_VERSION[] = "V10";
+static const char FIRMWARE_VERSION[] = "V11";
 static const char BUILD_LABEL[] = __DATE__ " " __TIME__;
 
 static const char WIFI_AP_SSID[] = "SD-CANbus-Logger";
@@ -480,6 +488,52 @@ bool verboseLoggingEnabled = false;
 bool verboseLoggingFrozen = false;
 portMUX_TYPE diagnosticMux = portMUX_INITIALIZER_UNLOCKED;
 
+// V11 always-on event history and bounded SD diagnostic capture.
+static const uint8_t ALWAYS_EVENT_CAPACITY = 64;
+static const uint32_t DIAG_CAPTURE_COOLDOWN_MS = 60000;
+static const uint8_t DIAG_CAPTURE_RECORDS_PER_LOOP = 8;
+struct AlwaysDiagnosticEvent {
+  uint64_t timestampUs;
+  uint16_t code;
+  uint8_t severity;
+  uint32_t value;
+  uint32_t context;
+  char message[48];
+};
+AlwaysDiagnosticEvent alwaysEvents[ALWAYS_EVENT_CAPACITY];
+uint8_t alwaysEventHead = 0;
+uint8_t alwaysEventCount = 0;
+uint32_t alwaysEventOverwrites = 0;
+uint32_t diagnosticCaptureSequence = 0;
+uint32_t diagnosticCaptureRequests = 0;
+uint32_t diagnosticCaptureCompleted = 0;
+uint32_t diagnosticCaptureFailures = 0;
+uint32_t diagnosticCaptureCoalesced = 0;
+uint32_t diagnosticCaptureLastMs = 0;
+uint32_t diagnosticCaptureLastDurationMs = 0;
+uint32_t diagnosticCaptureLastRecords = 0;
+uint32_t diagnosticCaptureLastEvents = 0;
+uint32_t diagnosticCaptureLastTriggers = 0;
+uint32_t diagnosticCapturePendingTriggers = 0;
+uint32_t diagnosticCaptureLastDropCount = 0;
+uint32_t diagnosticCaptureLastSdWriteFailures = 0;
+uint32_t diagnosticCaptureLastSdReadFailures = 0;
+uint32_t diagnosticCaptureLastSdMountFailures = 0;
+bool diagnosticCapturePending = false;
+bool diagnosticCaptureWriting = false;
+bool diagnosticCaptureAutomatic = false;
+char diagnosticCaptureReason[64] = "none";
+char diagnosticCapturePath[40] = "";
+File diagnosticCaptureFile;
+AlwaysDiagnosticEvent diagnosticCaptureEventSnapshot[ALWAYS_EVENT_CAPACITY];
+uint8_t diagnosticCaptureEventSnapshotCount = 0;
+DiagnosticRecord diagnosticCaptureRecordSnapshot[DIAG_RECORD_CAPACITY];
+uint16_t diagnosticCaptureRecordSnapshotCount = 0;
+uint16_t diagnosticCaptureEventIndex = 0;
+uint16_t diagnosticCaptureRecordIndex = 0;
+uint32_t diagnosticCaptureStartedMs = 0;
+String diagnosticCaptureSummary;
+
 
 // -----------------------------------------------------------------------------
 // V10 hardware diagnostic test framework
@@ -729,6 +783,15 @@ const char *diagnosticRecordName(uint16_t recordId);
 const char *diagnosticRecordTypeName(uint8_t dataType);
 const char *diagnosticRecordDetail(const DiagnosticRecord &record);
 void serviceVerboseDiagnostics();
+void recordAlwaysDiagnosticEvent(uint8_t severity, uint16_t code,
+                                 const char *message, uint32_t value = 0,
+                                 uint32_t context = 0);
+bool requestDiagnosticCapture(const char *reason, bool automatic = false);
+void serviceDiagnosticCapture();
+void failDiagnosticCapture(const char *reason);
+String makeDiagnosticCaptureStatusJson();
+void handleDiagnosticCaptureRequest();
+void handleDiagnosticCaptureStatus();
 void printVerboseStatus();
 void setVerboseLogging(bool enabled);
 void clearVerboseRecords();
@@ -965,6 +1028,24 @@ void loop() {
   startMDNSIfNeeded();
   serviceFaultLog();  // Diagnostic fault records retain priority over bulk CAN capture writes.
   serviceCANLogger();
+  if (canLogQueueDrops > diagnosticCaptureLastDropCount) {
+    uint32_t delta = canLogQueueDrops - diagnosticCaptureLastDropCount;
+    diagnosticCaptureLastDropCount = canLogQueueDrops;
+    recordAlwaysDiagnosticEvent(3, 2, "CAN logging queue drop", delta,
+                                canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0);
+    requestDiagnosticCapture("CAN queue drops", true);
+  }
+  if (sdWriteFailures > diagnosticCaptureLastSdWriteFailures ||
+      sdReadFailures > diagnosticCaptureLastSdReadFailures ||
+      sdMountFailures > diagnosticCaptureLastSdMountFailures) {
+    diagnosticCaptureLastSdWriteFailures = sdWriteFailures;
+    diagnosticCaptureLastSdReadFailures = sdReadFailures;
+    diagnosticCaptureLastSdMountFailures = sdMountFailures;
+    recordAlwaysDiagnosticEvent(3, 9, "SD operation failure counter increased",
+                                sdWriteFailures + sdReadFailures + sdMountFailures, 0);
+    requestDiagnosticCapture("SD operation failure", true);
+  }
+  serviceDiagnosticCapture();
   serviceDiagnosticTests();
   updateLed();
 
@@ -1121,7 +1202,7 @@ const char *diagnosticRecordDetail(const DiagnosticRecord &record) {
       default: return "stopped";
     }
   }
-  if (record.recordId == DIAG_ID_BOOT) return "firmware V10 boot/enable marker";
+  if (record.recordId == DIAG_ID_BOOT) return "firmware V11 boot/enable marker";
   return "";
 }
 
@@ -1232,6 +1313,233 @@ void serviceVerboseDiagnostics() {
   }
 }
 
+String makeDiagnosticCaptureStatusJson() {
+  String j = "{\"pending\":" + String(diagnosticCapturePending ? "true" : "false");
+  j += ",\"writing\":" + String(diagnosticCaptureWriting ? "true" : "false");
+  j += ",\"automatic\":" + String(diagnosticCaptureAutomatic ? "true" : "false");
+  j += ",\"reason\":\"" + jsonEscape(String(diagnosticCaptureReason)) + "\"";
+  j += ",\"file\":\"" + jsonEscape(String(diagnosticCapturePath)) + "\"";
+  j += ",\"requests\":" + String(diagnosticCaptureRequests);
+  j += ",\"completed\":" + String(diagnosticCaptureCompleted);
+  j += ",\"failures\":" + String(diagnosticCaptureFailures);
+  j += ",\"coalesced\":" + String(diagnosticCaptureCoalesced);
+  j += ",\"lastDurationMs\":" + String(diagnosticCaptureLastDurationMs);
+  j += ",\"lastEvents\":" + String(diagnosticCaptureLastEvents);
+  j += ",\"lastRecords\":" + String(diagnosticCaptureLastRecords) + "}";
+  return j;
+}
+
+bool requestDiagnosticCapture(const char *reason, bool automatic) {
+  uint32_t now = millis();
+  if (diagnosticCapturePending || diagnosticCaptureWriting) {
+    diagnosticCaptureCoalesced++;
+    diagnosticCapturePendingTriggers++;
+    return true; // Existing snapshot will contain the evidence; do not queue a duplicate.
+  }
+  if (automatic && diagnosticCaptureLastMs != 0 &&
+      (uint32_t)(now - diagnosticCaptureLastMs) < DIAG_CAPTURE_COOLDOWN_MS) {
+    diagnosticCaptureCoalesced++;
+    return false;
+  }
+  diagnosticCapturePending = true;
+  diagnosticCaptureAutomatic = automatic;
+  diagnosticCaptureRequests++;
+  diagnosticCapturePendingTriggers = 1;
+  snprintf(diagnosticCaptureReason, sizeof(diagnosticCaptureReason), "%s",
+           reason ? reason : (automatic ? "Automatic trigger" : "Manual request"));
+  diagnosticCaptureLastMs = now;
+  diagnosticCaptureEventSnapshotCount = alwaysEventCount;
+  uint8_t firstEvent = (alwaysEventHead + ALWAYS_EVENT_CAPACITY - alwaysEventCount) % ALWAYS_EVENT_CAPACITY;
+  for (uint8_t i = 0; i < diagnosticCaptureEventSnapshotCount; ++i)
+    diagnosticCaptureEventSnapshot[i] = alwaysEvents[(firstEvent + i) % ALWAYS_EVENT_CAPACITY];
+
+  portENTER_CRITICAL(&diagnosticMux);
+  diagnosticCaptureRecordSnapshotCount = diagnosticRecordCount;
+  uint16_t firstRecord = (diagnosticRecordHead + DIAG_RECORD_CAPACITY - diagnosticRecordCount) % DIAG_RECORD_CAPACITY;
+  for (uint16_t i = 0; i < diagnosticCaptureRecordSnapshotCount; ++i)
+    diagnosticCaptureRecordSnapshot[i] = diagnosticRecords[(firstRecord + i) % DIAG_RECORD_CAPACITY];
+  portEXIT_CRITICAL(&diagnosticMux);
+
+  diagnosticCaptureEventIndex = 0;
+  diagnosticCaptureRecordIndex = 0;
+  diagnosticCaptureLastEvents = diagnosticCaptureEventSnapshotCount;
+  diagnosticCaptureLastRecords = diagnosticCaptureRecordSnapshotCount;
+  diagnosticCaptureStartedMs = 0;
+  diagnosticCaptureSummary = "key,value\r\n";
+  diagnosticCaptureSummary += "firmware," + String(FIRMWARE_VERSION) + "\r\n";
+  diagnosticCaptureSummary += "build," + String(BUILD_LABEL) + "\r\n";
+  diagnosticCaptureSummary += "boot_id," + String(faultBootId) + "\r\n";
+  diagnosticCaptureSummary += "uptime_ms," + String(millis() - bootMillis) + "\r\n";
+  diagnosticCaptureSummary += "reset_reason," + systemInfo.resetReason + "\r\n";
+  diagnosticCaptureSummary += "capture_reason," + String(diagnosticCaptureReason) + "\r\n";
+  diagnosticCaptureSummary += "capture_type," + String(automatic ? "automatic" : "manual") + "\r\n";
+  diagnosticCaptureSummary += "free_heap," + String(ESP.getFreeHeap()) + "\r\n";
+  diagnosticCaptureSummary += "minimum_free_heap," + String(ESP.getMinFreeHeap()) + "\r\n";
+  diagnosticCaptureSummary += "largest_free_block," + String(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)) + "\r\n";
+  diagnosticCaptureSummary += "wifi_ap_clients," + String(WiFi.softAPgetStationNum()) + "\r\n";
+  diagnosticCaptureSummary += "wifi_sta_connected," + String(wifiStaConnected ? 1 : 0) + "\r\n";
+  diagnosticCaptureSummary += "can_logging_active," + String(canLoggingActive ? 1 : 0) + "\r\n";
+  diagnosticCaptureSummary += "can_logging_stopping," + String(canLoggingStopping ? 1 : 0) + "\r\n";
+  diagnosticCaptureSummary += "can_frames_received," + String(canFramesReceived) + "\r\n";
+  diagnosticCaptureSummary += "can_frames_written," + String(canLogFramesWritten) + "\r\n";
+  diagnosticCaptureSummary += "can_queue_depth," + String(canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0) + "\r\n";
+  diagnosticCaptureSummary += "can_queue_high_water," + String(canLogQueueHighWater) + "\r\n";
+  diagnosticCaptureSummary += "can_queue_drops," + String(canLogQueueDrops) + "\r\n";
+  diagnosticCaptureSummary += "can_write_failures," + String(canLogWriteFailures) + "\r\n";
+  diagnosticCaptureSummary += "can_last_write_ms," + String(canLogLastWriteMs) + "\r\n";
+  diagnosticCaptureSummary += "can_max_write_ms," + String(canLogMaxWriteMs) + "\r\n";
+  diagnosticCaptureSummary += "sd_mounted," + String(sdReady ? 1 : 0) + "\r\n";
+  diagnosticCaptureSummary += "sd_write_failures," + String(sdWriteFailures) + "\r\n";
+  diagnosticCaptureSummary += "sd_read_failures," + String(sdReadFailures) + "\r\n";
+  diagnosticCaptureSummary += "http_requests," + String(httpRequests) + "\r\n";
+  diagnosticCaptureSummary += "http_max_duration_us," + String(httpMaxDurationUs) + "\r\n";
+  diagnosticCaptureSummary += "http_max_route," + String(httpMaxRoute) + "\r\n";
+  diagnosticCaptureSummary += "loop_max_duration_us," + String(loopMaxDurationUs) + "\r\n";
+  diagnosticCaptureSummary += "loop_max_gap_us," + String(loopMaxGapUs) + "\r\n";
+  diagnosticCaptureSummary += "loop_threshold_ms," + String(loopDiagnosticThresholdMs) + "\r\n";
+  diagnosticCaptureSummary += "active_fault_count," + String(getActiveFaultCount()) + "\r\n";
+  for (uint8_t i = 0; i < FAULT_ID_COUNT; ++i) {
+    if (!activeFaults[i].active) continue;
+    String faultText = String(activeFaults[i].subsystem) + ":" + String(activeFaults[i].code) + ":" + String(activeFaults[i].description);
+    faultText.replace(",", ";"); faultText.replace("\r", " "); faultText.replace("\n", " ");
+    diagnosticCaptureSummary += "active_fault," + faultText + "\r\n";
+  }
+  diagnosticCaptureSummary += "event_history_overwrites," + String(alwaysEventOverwrites) + "\r\n";
+  diagnosticCaptureSummary += "verbose_records_overwritten," + String(diagnosticRecordsOverwritten) + "\r\n";
+  diagnosticCaptureSummary += "coalesced_triggers," + String(diagnosticCapturePendingTriggers - 1) + "\r\n";
+  return true;
+}
+
+void failDiagnosticCapture(const char *reason) {
+  if (diagnosticCaptureFile) {
+    sdOperationActive = true;
+    diagnosticCaptureFile.close();
+    sdOperationActive = false;
+  }
+  diagnosticCaptureWriting = false;
+  diagnosticCapturePending = false;
+  diagnosticCaptureFailures++;
+  recordAlwaysDiagnosticEvent(3, 10, reason ? reason : "Diagnostic snapshot write failed", 0, 0);
+}
+
+void serviceDiagnosticCapture() {
+  if (!diagnosticCapturePending && !diagnosticCaptureWriting) return;
+  if (canLoggingActive || canLoggingStopping || canLogFileOpen || sdOperationActive) return;
+  if (!sdReady) {
+    if (diagnosticCaptureWriting) {
+      diagnosticCaptureFile.close();
+      diagnosticCaptureWriting = false;
+      diagnosticCapturePending = false;
+      diagnosticCaptureFailures++;
+      recordAlwaysDiagnosticEvent(3, 5, "Diagnostic snapshot interrupted: SD unavailable", 0, 0);
+    }
+    // Retain a pending request in RAM until the SD card is mounted again.
+    return;
+  }
+
+  if (diagnosticCapturePending && !diagnosticCaptureWriting) {
+    char path[40];
+    bool found = false;
+    for (uint32_t n = 1; n <= 99999; ++n) {
+      snprintf(path, sizeof(path), "/diag/DIAG_%05lu.CSV", (unsigned long)n);
+      if (!SD.exists(path)) { found = true; diagnosticCaptureSequence = n; break; }
+    }
+    if (!found) {
+      diagnosticCapturePending = false;
+      diagnosticCaptureFailures++;
+      recordAlwaysDiagnosticEvent(3, 6, "Diagnostic snapshot failed: no filename available", 0, 0);
+      return;
+    }
+    sdOperationActive = true;
+    diagnosticCaptureFile = SD.open(path, FILE_WRITE);
+    if (!diagnosticCaptureFile) {
+      sdOperationActive = false;
+      diagnosticCapturePending = false;
+      diagnosticCaptureFailures++;
+      recordAlwaysDiagnosticEvent(3, 7, "Diagnostic snapshot file open failed", 0, 0);
+      return;
+    }
+    snprintf(diagnosticCapturePath, sizeof(diagnosticCapturePath), "%s", path);
+    diagnosticCaptureFile.print(diagnosticCaptureSummary);
+    diagnosticCaptureFile.println();
+    diagnosticCaptureFile.println("section,event_uptime_us,severity,code,value,context,message");
+    diagnosticCaptureFile.flush();
+    bool headerWriteFailed = diagnosticCaptureFile.getWriteError() != 0;
+    sdOperationActive = false;
+    if (headerWriteFailed) {
+      failDiagnosticCapture("Diagnostic snapshot header write failed");
+      return;
+    }
+    diagnosticCaptureWriting = true;
+    diagnosticCapturePending = false;
+    diagnosticCaptureStartedMs = millis();
+    return;
+  }
+
+  sdOperationActive = true;
+  uint8_t rows = 0;
+  while (rows < DIAG_CAPTURE_RECORDS_PER_LOOP &&
+         diagnosticCaptureEventIndex < diagnosticCaptureEventSnapshotCount) {
+    const AlwaysDiagnosticEvent &e = diagnosticCaptureEventSnapshot[diagnosticCaptureEventIndex++];
+    diagnosticCaptureFile.print("event,");
+    diagnosticCaptureFile.print((unsigned long long)e.timestampUs); diagnosticCaptureFile.print(',');
+    diagnosticCaptureFile.print(e.severity); diagnosticCaptureFile.print(',');
+    diagnosticCaptureFile.print(e.code); diagnosticCaptureFile.print(',');
+    diagnosticCaptureFile.print(e.value); diagnosticCaptureFile.print(',');
+    diagnosticCaptureFile.print(e.context); diagnosticCaptureFile.print(',');
+    String msg(e.message); msg.replace(",", ";"); msg.replace("\r", " "); msg.replace("\n", " ");
+    diagnosticCaptureFile.println(msg);
+    rows++;
+  }
+  while (rows < DIAG_CAPTURE_RECORDS_PER_LOOP &&
+         diagnosticCaptureEventIndex >= diagnosticCaptureEventSnapshotCount &&
+         diagnosticCaptureRecordIndex < diagnosticCaptureRecordSnapshotCount) {
+    const DiagnosticRecord &r = diagnosticCaptureRecordSnapshot[diagnosticCaptureRecordIndex++];
+    diagnosticCaptureFile.print("record,");
+    diagnosticCaptureFile.print((unsigned long long)r.timestampUs); diagnosticCaptureFile.print(",,");
+    diagnosticCaptureFile.print(r.recordId); diagnosticCaptureFile.print(',');
+    diagnosticCaptureFile.print(r.value); diagnosticCaptureFile.print(',');
+    diagnosticCaptureFile.print(r.context); diagnosticCaptureFile.print(',');
+    diagnosticCaptureFile.println(diagnosticRecordName(r.recordId));
+    rows++;
+  }
+  diagnosticCaptureFile.flush();
+  bool batchWriteFailed = diagnosticCaptureFile.getWriteError() != 0;
+  sdOperationActive = false;
+  if (batchWriteFailed) {
+    failDiagnosticCapture("Diagnostic snapshot data write failed");
+    return;
+  }
+
+  if (diagnosticCaptureEventIndex >= diagnosticCaptureEventSnapshotCount &&
+      diagnosticCaptureRecordIndex >= diagnosticCaptureRecordSnapshotCount) {
+    sdOperationActive = true;
+    diagnosticCaptureFile.close();
+    sdOperationActive = false;
+    diagnosticCaptureWriting = false;
+    diagnosticCaptureCompleted++;
+    diagnosticCaptureLastDurationMs = millis() - diagnosticCaptureStartedMs;
+    diagnosticCapturePendingTriggers = 0;
+    recordAlwaysDiagnosticEvent(1, 8, "Diagnostic snapshot saved", diagnosticCaptureLastDurationMs,
+                                diagnosticCaptureLastRecords);
+    addEvent("INFO", "Diagnostic snapshot saved to SD");
+    refreshSDUsageInformation();
+  }
+}
+
+void handleDiagnosticCaptureRequest() {
+  uint32_t started = micros();
+  bool accepted = requestDiagnosticCapture("Manual browser request", false);
+  sendHttpResponse(accepted ? 202 : 409, "application/json", makeDiagnosticCaptureStatusJson());
+  recordHttp("POST", "/api/diag-capture", started, accepted ? 202 : 409);
+}
+
+void handleDiagnosticCaptureStatus() {
+  uint32_t started = micros();
+  sendHttpResponse(200, "application/json", makeDiagnosticCaptureStatusJson());
+  recordHttp("GET", "/api/diag-capture/status", started, 200);
+}
+
 void setVerboseLogging(bool enabled) {
   if (enabled) {
     verboseLoggingEnabled = true;
@@ -1324,6 +1632,21 @@ String makeVerboseStatusJson() {
 // -----------------------------------------------------------------------------
 // -----------------------------------------------------------------------------
 
+void recordAlwaysDiagnosticEvent(uint8_t severity, uint16_t code,
+                                 const char *message, uint32_t value,
+                                 uint32_t context) {
+  AlwaysDiagnosticEvent &e = alwaysEvents[alwaysEventHead];
+  e.timestampUs = (uint64_t)esp_timer_get_time();
+  e.code = code;
+  e.severity = severity;
+  e.value = value;
+  e.context = context;
+  snprintf(e.message, sizeof(e.message), "%s", message ? message : "");
+  alwaysEventHead = (alwaysEventHead + 1) % ALWAYS_EVENT_CAPACITY;
+  if (alwaysEventCount < ALWAYS_EVENT_CAPACITY) alwaysEventCount++;
+  else alwaysEventOverwrites++;
+}
+
 void addEvent(const char *severity, const char *message) {
   DiagnosticEvent &event = eventHistory[eventHead];
 
@@ -1337,6 +1660,10 @@ void addEvent(const char *severity, const char *message) {
                           !strcmp(severity, "WARN") ? 2 : 1;
   recordDiagnostic(DIAG_ID_EVENT_HASH, DIAG_TYPE_EVENT,
                    diagnosticStringHash(message), severityCode);
+  uint8_t severityLevel = !strcmp(severity, "ERROR") ? 3 :
+                          !strcmp(severity, "WARN") ? 2 : 1;
+  recordAlwaysDiagnosticEvent(severityLevel, 1, message, severityCode, 0);
+  if (severityLevel == 3) requestDiagnosticCapture(message, true);
 }
 
 void printEvents() {
@@ -1402,6 +1729,8 @@ void addLoopTimingEvent() {
   loopEventHead = (loopEventHead + 1) % LOOP_EVENT_HISTORY_SIZE;
   if (loopEventCount < LOOP_EVENT_HISTORY_SIZE) loopEventCount++;
   loopTimingEventCount++;
+  recordAlwaysDiagnosticEvent(2, 3, "Main loop timing threshold exceeded", loopLastGapUs, loopLastDurationUs);
+  requestDiagnosticCapture("Loop timing threshold", true);
   recordDiagnostic(DIAG_ID_LOOP_GAP_US, DIAG_TYPE_U32, loopLastGapUs, httpLastStatusCode);
   recordDiagnostic(DIAG_ID_LOOP_DURATION_US, DIAG_TYPE_U32, loopLastDurationUs,
                    diagnosticStringHash(httpLastRoute));
@@ -2277,6 +2606,7 @@ bool startCANLogging() {
   canLogFramesQueued = 0;
   canLogFramesWritten = 0;
   canLogQueueDrops = 0;
+  diagnosticCaptureLastDropCount = 0;
   canLogWriteFailures = 0;
   canLogWriteOperations = 0;
   canLogLastWriteMs = 0;
@@ -3649,6 +3979,8 @@ void configureWebServer() {
   server.on("/api/diagnostics/status", HTTP_GET, handleDiagnosticsStatus);
   server.on("/api/diagnostics/run", HTTP_POST, handleDiagnosticsRun);
   server.on("/api/diagnostics/confirm", HTTP_POST, handleDiagnosticsConfirm);
+  server.on("/api/diag-capture", HTTP_POST, handleDiagnosticCaptureRequest);
+  server.on("/api/diag-capture/status", HTTP_GET, handleDiagnosticCaptureStatus);
   server.on("/api/verbose", HTTP_GET, handleVerboseStatus);
   server.on("/api/verbose/start", HTTP_POST, handleVerboseStart);
   server.on("/api/verbose/stop", HTTP_POST, handleVerboseStop);
@@ -4612,6 +4944,18 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
 </div>
 
 <section class="card">
+  <h2>Diagnostic snapshot capture</h2>
+  <div class="row"><span>Capture state</span><span class="value" id="diagCaptureState">--</span></div>
+  <div class="row"><span>Last file</span><span class="value" id="diagCaptureFile">--</span></div>
+  <div class="row"><span>Completed / failed</span><span class="value" id="diagCaptureTotals">--</span></div>
+  <div class="row"><span>Coalesced triggers</span><span class="value" id="diagCaptureCoalesced">--</span></div>
+  <button onclick="captureDiagnostics()">Capture Diagnostics to SD</button>
+  <button class="secondary" onclick="refreshDiagnosticCapture()">Refresh capture status</button>
+  <p class="small muted">Captures current system status, recent always-on events, and retained verbose records. Automatic captures are triggered by ERROR events, CAN logging queue drops, and main-loop timing threshold excursions. Snapshot writing waits until CAN logging is stopped.</p>
+  <div id="diagCaptureMessage" class="small muted"></div>
+</section>
+
+<section class="card">
   <h2>Verbose diagnostic recording</h2>
   <div class="row"><span>Recorder state</span><span class="value" id="verboseState">--</span></div>
   <div class="row"><span>Records retained / capacity</span><span class="value" id="verboseRecords">--</span></div>
@@ -4748,7 +5092,7 @@ function refreshActivePage(){
     case 'overview': refreshFaults(); break;
     case 'can': refreshCanFrames(); break;
     case 'diagnostics': refreshDiagnostics(); break;
-    case 'system': refreshFaults();refreshEvents();refreshHttpErrors();refreshLoopEvents();refreshVerbose();break;
+    case 'system': refreshFaults();refreshEvents();refreshHttpErrors();refreshLoopEvents();refreshVerbose();refreshDiagnosticCapture();break;
     case 'files': refreshFiles();break;
   }
 }
@@ -4863,6 +5207,25 @@ async function refreshCanFrames(){
     host.textContent=lines.join('\n');
     host.style.whiteSpace='pre-wrap';
   }catch(e){host.textContent='CAN frame history unavailable: '+e.message;}
+}
+
+async function refreshDiagnosticCapture(){
+  try{
+    const s=await fetchJson('/api/diag-capture/status');
+    setText('diagCaptureState',s.writing?'WRITING':(s.pending?'PENDING':'IDLE'));
+    setText('diagCaptureFile',s.file||'None');
+    setText('diagCaptureTotals',s.completed+' / '+s.failures);
+    setText('diagCaptureCoalesced',s.coalesced);
+  }catch(e){setText('diagCaptureState','Unavailable: '+e.message);}
+}
+async function captureDiagnostics(){
+  try{
+    const r=await fetch('/api/diag-capture',{method:'POST'});
+    const s=await r.json();
+    if(!r.ok)throw new Error('HTTP '+r.status+'; capture may already be pending or SD unavailable');
+    setText('diagCaptureMessage','Capture accepted. It will be written after CAN logging stops.');
+    await refreshDiagnosticCapture();
+  }catch(e){setText('diagCaptureMessage','Capture request failed: '+e.message);}
 }
 
 async function refreshVerbose(){
@@ -5185,6 +5548,9 @@ void processSerialCommand(char *command) {
   } else if (!strcmp(command, "diag confirm fail")) {
     if (diagnosticLedAwaitingConfirmation) completeLedDiagnostic(false);
     else Serial.println(F("[DIAG] No LED test is awaiting confirmation."));
+  } else if (!strcmp(command, "diag capture")) {
+    bool accepted = requestDiagnosticCapture("Manual serial request", false);
+    Serial.println(accepted ? F("[DIAG] Snapshot queued.") : F("[DIAG] Snapshot not queued; check status/SD/cooldown."));
   } else if (!strcmp(command, "verbose status")) {
     printVerboseStatus();
   } else if (!strcmp(command, "verbose on")) {
@@ -5350,6 +5716,7 @@ void printHelp() {
   Serial.println(F("verbose freeze/resume        Freeze/resume the RAM record buffer"));
   Serial.println(F("verbose clear                Clear retained RAM records"));
   Serial.println(F("verbose interval <ms>        Set sample interval (250-10000 ms)"));
+  Serial.println(F("diag capture                 Save recent diagnostic snapshot to SD"));
   Serial.println(F("diag threshold [ms]          Show/set loop event threshold (10-1000 ms)"));
   Serial.println(F("can                          Show the 16 most recent CAN frames"));
   Serial.println(F("can frames [count]           Show 1-32 recent CAN frames"));
@@ -5372,7 +5739,7 @@ void printHelp() {
   Serial.println();
   Serial.println(F("SD file inspection is read-only and restricted to /diag."));
   Serial.println(F("CAN/TWAI is fixed at 250 kbit/s, listen-only; binary CAN capture is stored under /diag."));
-  Serial.println(F("Verbose diagnostics are RAM-only; enable with 'verbose on'."));
+  Serial.println(F("Verbose diagnostics are RAM-only; enable with 'verbose on'. Diagnostic snapshots are saved under /diag/DIAG_*.CSV."));
   Serial.println(F("AP remains enabled as a recovery interface."));
   Serial.println(F("Wi-Fi password is never printed."));
   Serial.println();
