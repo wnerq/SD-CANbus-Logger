@@ -1,15 +1,16 @@
 /*
   SD-CANbus-Logger.ino
-  Firmware: V13
+  Firmware: V14
 
   Project: SD-CANbus-Logger
   Target: ESP32-D0WD-V3-based CAN logger hardware
   Framework target: Arduino-ESP32 3.3.x / ESP-IDF 5.x
 
-  V13 purpose:
-    - Automatically rotate binary CAN capture files at a configurable size.
-    - Persist the selected file-size limit (1-64 MiB) and expose it through
-      browser and serial interfaces.
+  V14 purpose:
+    - Preserve V13 configurable, persistent binary CAN capture-file rotation.
+    - Add safe per-file deletion in /diag through the Files & Tools page.
+    - Improve file-size setting placement, saved-value feedback, and capture-state
+      locking so the setting cannot be edited while capture is active.
     - Preserve queued CAN records across file rotation and continue capture.
 
   V11 purpose:
@@ -165,7 +166,7 @@
 // -----------------------------------------------------------------------------
 
 static const char PROJECT_NAME[] = "SD-CANbus-Logger";
-static const char FIRMWARE_VERSION[] = "V13";
+static const char FIRMWARE_VERSION[] = "V14";
 static const char BUILD_LABEL[] = __DATE__ " " __TIME__;
 
 static const char WIFI_AP_SSID[] = "SD-CANbus-Logger";
@@ -871,6 +872,7 @@ void printSDFile(const char *path, const char *mode, uint16_t lineCount);
 void handleFileList();
 void handleFileView();
 void handleFileDownload();
+void handleFileDelete();
 void handleResetRequest();
 bool finalizeCaptureForReset(uint32_t timeoutMs = 5000);
 void requestSoftwareReset(const char *source);
@@ -2286,6 +2288,49 @@ void handleFileList() {
   sdOperationActive = false;
   sendHttpResponse(200, "application/json", json);
   recordHttp("GET", "/api/files", started, 200);
+}
+
+void handleFileDelete() {
+  uint32_t started = micros();
+  if (canLoggingActive || canLoggingStopping || canLogRotating || canLogFileOpen) {
+    sendHttpResponse(409, "application/json", "{\"error\":\"Stop and fully finalize CAN capture before deleting SD files.\"}");
+    recordHttp("POST", "/api/file/delete", started, 409);
+    return;
+  }
+  if (!sdReady || sdOperationActive) {
+    sendHttpResponse(503, "application/json", "{\"error\":\"SD unavailable or busy.\"}");
+    recordHttp("POST", "/api/file/delete", started, 503);
+    return;
+  }
+
+  String path = server.arg("path");
+  // Deletion is deliberately limited to a single direct child of /diag.
+  // This excludes traversal, nested paths, directories, and volume-wide erase.
+  if (!path.startsWith("/diag/") || path.length() <= 6 ||
+      path.indexOf("..") >= 0 || path.indexOf('\\') >= 0 ||
+      path.substring(6).indexOf('/') >= 0) {
+    sendHttpResponse(400, "application/json", "{\"error\":\"Only files directly inside /diag can be deleted.\"}");
+    sdFileOperationFailures++;
+    recordHttp("POST", "/api/file/delete", started, 400);
+    return;
+  }
+  sdOperationActive = true;
+  File target = SD.open(path.c_str(), FILE_READ);
+  if (!target || target.isDirectory()) {
+    if (target) target.close();
+    sdOperationActive = false;
+    sendHttpResponse(404, "application/json", "{\"error\":\"File not found or target is a directory.\"}");
+    recordHttp("POST", "/api/file/delete", started, 404);
+    return;
+  }
+  target.close();
+  bool removed = SD.remove(path.c_str());
+  sdOperationActive = false;
+  if (!removed) sdFileOperationFailures++;
+  sendHttpResponse(removed ? 200 : 500, "application/json",
+                   removed ? "{\"ok\":true}" : "{\"error\":\"SD card could not delete the file.\"}");
+  if (removed) refreshSDUsageInformation();
+  recordHttp("POST", "/api/file/delete", started, removed ? 200 : 500);
 }
 
 void handleFileView() {
@@ -4145,6 +4190,7 @@ void configureWebServer() {
   server.on("/download-verbose", HTTP_GET, handleVerboseDownload);
   server.on("/api/faults", HTTP_GET, handleFaults);
   server.on("/api/files", HTTP_GET, handleFileList);
+  server.on("/api/file/delete", HTTP_POST, handleFileDelete);
   server.on("/api/file", HTTP_GET, handleFileView);
   server.on("/download", HTTP_GET, handleFileDownload);
   server.on("/api/reset", HTTP_POST, handleResetRequest);
@@ -4939,6 +4985,11 @@ h3{font-size:1rem;margin:0 0 9px}
 .card{background:#fff;border:1px solid #d9dee7;border-radius:10px;padding:15px;margin:0 0 12px}
 .row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid #edf0f4}
 .row:last-child{border-bottom:0}
+.file-size-setting{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0 4px}
+.file-size-setting label{font-weight:600}
+.file-size-setting input{width:88px;padding:8px;border:1px solid #cfd4dc;border-radius:6px;font-size:1rem}
+.file-actions{display:flex;flex-wrap:wrap;gap:4px}
+.file-actions button{margin:2px;padding:7px 10px;font-size:.85rem}
 .value{font-weight:600;text-align:right;overflow-wrap:anywhere}
 .health{font-size:1.05rem;font-weight:700}
 button{background:#155eef;color:#fff;border:0;border-radius:7px;padding:10px 14px;font-size:.95rem;margin:5px 5px 5px 0;cursor:pointer}
@@ -5151,8 +5202,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
   <div class="row"><span>Queue depth / high-water</span><span class="value" id="logQueue">--</span></div>
   <div class="row"><span>Dropped / write failures</span><span class="value" id="logDrops">--</span></div>
   <div class="row"><span>Last / max write</span><span class="value" id="logTiming">--</span></div>
-  <div class="row"><label for="logFileSizeMiB">Maximum file size (MiB, 1-64)</label><input id="logFileSizeMiB" type="number" min="1" max="64" step="1" value="8"></div>
-  <button class="secondary" onclick="saveLogFileSize()">Save file size limit</button>
+  <div class="file-size-setting">
+    <label for="logFileSizeMiB">Maximum file size per log file (MiB, 1-64)</label>
+    <input id="logFileSizeMiB" type="number" min="1" max="64" step="1" value="8">
+    <button id="saveLogFileSizeButton" class="secondary" onclick="saveLogFileSize()">Save</button>
+  </div>
+  <div id="logFileSizeSaved" class="small muted">Saved setting: loading...</div>
   <button onclick="startCapture()">Start new capture</button>
   <button class="secondary" onclick="stopCapture()">Stop capture</button>
   <button class="secondary" onclick="refreshLogging()">Refresh capture status</button>
@@ -5302,7 +5357,7 @@ async function refreshFiles(){
       const name=document.createElement('span');
       name.textContent=entry.name+(entry.directory?'/':'');
       const actions=document.createElement('span');
-      actions.className='value';
+      actions.className='value file-actions';
       if(!entry.directory){
         const isBinary=entry.name.toLowerCase().endsWith('.bin');
         if(!isBinary){
@@ -5313,10 +5368,26 @@ async function refreshFiles(){
         const download=document.createElement('button');download.textContent='Download';
         download.onclick=()=>{if(captureAccessPaused){setText('message','Stop CAN capture before downloading SD files.');return;}window.location.href='/download?path='+encodeURIComponent(entry.name.startsWith('/')?entry.name:'/diag/'+entry.name);};
         actions.append(download);
+        const remove=document.createElement('button');remove.className='secondary';remove.textContent='Delete';
+        remove.onclick=()=>deleteSDFile(entry.name);
+        actions.append(remove);
       }else{actions.textContent='Directory';}
       row.append(name,actions);host.appendChild(row);
     });
   }catch(e){host.textContent='File listing failed: '+e.message;}
+}
+async function deleteSDFile(name){
+  if(captureAccessPaused){setText('message','Stop CAN capture before deleting SD files.');return;}
+  const path=name.startsWith('/')?name:'/diag/'+name;
+  if(!confirm('Permanently delete '+path+'? This cannot be undone.'))return;
+  try{
+    const response=await fetch('/api/file/delete',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'path='+encodeURIComponent(path)});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||('HTTP '+response.status));
+    setText('message','Deleted '+path+'.');
+    await refreshFiles();
+    refreshStatus();
+  }catch(e){setText('message','Delete failed for '+path+': '+e.message);}
 }
 async function viewFile(name){
   if(captureAccessPaused){setText('fileContents','File preview is unavailable during CAN capture.');return;}
@@ -5339,15 +5410,21 @@ async function requestReset(){
   }catch(e){setText('message','Restart request failed: '+e.message);}
 }
 async function refreshLogging(){
-  try{const s=await fetchJson('/api/logging');
+  try{
+    const s=await fetchJson('/api/logging');
+    const busy=!!(s.active||s.stopping||s.rotating);
     const wasPaused=captureAccessPaused;
-    captureAccessPaused=!!(s.active||s.stopping||s.rotating);
-    if(captureAccessPaused) showCaptureFilePause();
-    else if(wasPaused) refreshFiles();
+    captureAccessPaused=busy;
+    if(captureAccessPaused)showCaptureFilePause();
+    else if(wasPaused)refreshFiles();
     setText('logState',s.rotating?'ROTATING FILE':(s.active?'RECORDING':(s.stopping?'STOPPING / DRAINING':'STOPPED')));
     setText('logFile',s.file||'None');
     setText('logFrames',s.framesQueued+' / '+s.framesWritten+' total; '+s.currentFileRecords+' / '+s.maxRecords+' this file');
-    const sizeInput=document.getElementById('logFileSizeMiB');if(sizeInput && document.activeElement!==sizeInput)sizeInput.value=s.fileSizeMiB;
+    const sizeInput=document.getElementById('logFileSizeMiB');
+    const saveButton=document.getElementById('saveLogFileSizeButton');
+    if(sizeInput){sizeInput.disabled=busy;if(document.activeElement!==sizeInput || busy)sizeInput.value=s.fileSizeMiB;}
+    if(saveButton)saveButton.disabled=busy;
+    setText('logFileSizeSaved','Saved setting: '+s.fileSizeMiB+' MiB'+(busy?' (locked during capture)':' (change applies to the next capture)'));
     setText('logQueue',s.queueDepth+' / '+s.queueHighWater);
     setText('logDrops',s.queueDrops+' / '+s.writeFailures);
     setText('logTiming',s.lastWriteMs+' / '+s.maxWriteMs+' ms; file '+s.currentFileSizeBytes+' / '+s.maxFileSizeBytes+' bytes; rotations '+s.rotationCount);
@@ -5357,8 +5434,17 @@ async function saveLogFileSize(){
   const input=document.getElementById('logFileSizeMiB');
   const mib=Number(input.value);
   if(!Number.isInteger(mib)||mib<1||mib>64){setText('message','File size must be a whole number from 1 to 64 MiB.');return;}
-  try{const r=await fetch('/api/logging/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'fileSizeMiB='+encodeURIComponent(mib)});const s=await r.json();if(!r.ok)throw new Error(s.error||('HTTP '+r.status));setText('message','File rotation limit saved: '+s.fileSizeMiB+' MiB. Applies to the next capture.');refreshLogging();}
-  catch(e){setText('message','Could not save file size: '+e.message);}
+  const button=document.getElementById('saveLogFileSizeButton');
+  if(button)button.disabled=true;
+  try{
+    const r=await fetch('/api/logging/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'fileSizeMiB='+encodeURIComponent(mib)});
+    const s=await r.json();
+    if(!r.ok)throw new Error(s.error||('HTTP '+r.status));
+    input.value=s.fileSizeMiB;
+    setText('message','Saved file-size limit: '+s.fileSizeMiB+' MiB. It will be used for the next capture.');
+    await refreshLogging();
+  }catch(e){setText('message','File-size change rejected: '+e.message);await refreshLogging();}
+  finally{if(button)button.disabled=captureAccessPaused;}
 }
 
 async function startCapture(){
