@@ -1,10 +1,16 @@
 /*
   SD-CANbus-Logger.ino
-  Firmware: V11
+  Firmware: V12
 
   Project: SD-CANbus-Logger
   Target: ESP32-D0WD-V3-based CAN logger hardware
   Framework target: Arduino-ESP32 3.3.x / ESP-IDF 5.x
+
+  V12 purpose:
+    - Limit each binary CAN capture to 8 MiB, with record capacity derived from
+      the 32-byte header and fixed 22-byte record format.
+    - Stop, drain excess queued records, and finalize automatically at the limit.
+    - Report the limit state and intentionally excluded queued frames.
 
   V11 purpose:
     - Add independent always-on diagnostic event history and SD snapshot capture.
@@ -159,7 +165,7 @@
 // -----------------------------------------------------------------------------
 
 static const char PROJECT_NAME[] = "SD-CANbus-Logger";
-static const char FIRMWARE_VERSION[] = "V11";
+static const char FIRMWARE_VERSION[] = "V12";
 static const char BUILD_LABEL[] = __DATE__ " " __TIME__;
 
 static const char WIFI_AP_SSID[] = "SD-CANbus-Logger";
@@ -273,6 +279,13 @@ struct CanLogRecord {
 #pragma pack(pop)
 static_assert(sizeof(CanLogFileHeader) == 32, "CAN log header size changed");
 static_assert(sizeof(CanLogRecord) == 22, "CAN log record size changed");
+// One authoritative capture limit. Record capacity is derived from the on-card
+// format so the final file never contains a partial record or exceeds this size.
+static const uint32_t CAN_LOG_MAX_FILE_SIZE_BYTES = 8UL * 1024UL * 1024UL;
+static const uint32_t CAN_LOG_MAX_RECORDS =
+    (CAN_LOG_MAX_FILE_SIZE_BYTES - sizeof(CanLogFileHeader)) / sizeof(CanLogRecord);
+static_assert(CAN_LOG_MAX_FILE_SIZE_BYTES > sizeof(CanLogFileHeader),
+              "CAN log size limit must accommodate the file header");
 
 // Fault IDs represent independent fault conditions. Several conditions can be
 // active simultaneously within the same subsystem.
@@ -622,6 +635,8 @@ uint32_t canLogMaxWriteMs = 0;
 uint32_t canLogLastBatchRecords = 0;
 uint32_t canLogQueueHighWater = 0;
 uint32_t canLogStartTimestampUs = 0;
+bool canLogLimitReached = false;
+uint32_t canLogLimitDiscardedFrames = 0;
 uint32_t canLogLastFlushMs = 0;
 bool canRecoveryRequested = false;
 bool canRxTaskStarted = false;
@@ -2328,6 +2343,18 @@ void handleFileDownload() {
   server.sendHeader("Cache-Control", "no-store");
   server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
   size_t expected = file.size();
+  // Protect the ESP32 from attempting browser downloads of legacy oversized
+  // binary captures created before the per-capture limit was introduced.
+  if (path.endsWith(".BIN") && expected > CAN_LOG_MAX_FILE_SIZE_BYTES) {
+    file.close();
+    sdOperationActive = false;
+    sdFileOperationFailures++;
+    sendHttpResponse(413, "text/plain",
+                     "Binary CAN capture exceeds the 8 MiB web-download limit. "
+                     "Remove the SD card and copy this legacy file with a card reader.");
+    recordHttp("GET", "/download", started, 413);
+    return;
+  }
   size_t sent = server.streamFile(file, "application/octet-stream");
   file.close();
   sdOperationActive = false;
@@ -2613,6 +2640,8 @@ bool startCANLogging() {
   canLogMaxWriteMs = 0;
   canLogLastBatchRecords = 0;
   canLogQueueHighWater = 0;
+  canLogLimitReached = false;
+  canLogLimitDiscardedFrames = 0;
   canLogStartTimestampUs = (uint32_t)header.startTimestampUs;
   canLogLastFlushMs = millis();
   portENTER_CRITICAL(&canMux);
@@ -2628,13 +2657,54 @@ bool startCANLogging() {
 
 void serviceCANLogger() {
   if (!canLogFileOpen || !canLogQueue || sdOperationActive) return;
-  CanLogRecord batch[CAN_LOG_BATCH_RECORDS];
-  uint8_t count = 0;
-  while (count < CAN_LOG_BATCH_RECORDS && xQueueReceive(canLogQueue, &batch[count], 0) == pdTRUE) count++;
-  if (count == 0) {
-    if (canLoggingStopping && uxQueueMessagesWaiting(canLogQueue) == 0) stopCANLogging(true);
+
+  // Once the final permitted record has been written, stop accepting frames,
+  // wait for any in-flight receive-task enqueue, account for and discard the
+  // excess queued records, then close the file cleanly.
+  if (canLogLimitReached || canLogFramesWritten >= CAN_LOG_MAX_RECORDS) {
+    canLogLimitReached = true;
+    portENTER_CRITICAL(&canMux);
+    canLoggingActive = false;
+    portEXIT_CRITICAL(&canMux);
+    canLoggingStopping = true;
+
+    uint32_t waitStarted = millis();
+    for (;;) {
+      uint32_t inFlight;
+      portENTER_CRITICAL(&canMux);
+      inFlight = canLogEnqueueInFlight;
+      portEXIT_CRITICAL(&canMux);
+      if (inFlight == 0) break;
+      if ((uint32_t)(millis() - waitStarted) >= 50) return;
+      vTaskDelay(1);
+    }
+
+    UBaseType_t queuedBeyondLimit = uxQueueMessagesWaiting(canLogQueue);
+    if (queuedBeyondLimit > 0) {
+      canLogLimitDiscardedFrames += queuedBeyondLimit;
+      xQueueReset(canLogQueue);
+    }
+    stopCANLogging(true);
     return;
   }
+
+  uint32_t recordsRemaining = CAN_LOG_MAX_RECORDS - canLogFramesWritten;
+  uint8_t batchLimit = recordsRemaining < CAN_LOG_BATCH_RECORDS
+                           ? (uint8_t)recordsRemaining
+                           : CAN_LOG_BATCH_RECORDS;
+  CanLogRecord batch[CAN_LOG_BATCH_RECORDS];
+  uint8_t count = 0;
+  while (count < batchLimit &&
+         xQueueReceive(canLogQueue, &batch[count], 0) == pdTRUE) {
+    count++;
+  }
+  if (count == 0) {
+    if (canLoggingStopping && uxQueueMessagesWaiting(canLogQueue) == 0) {
+      stopCANLogging(true);
+    }
+    return;
+  }
+
   sdOperationActive = true;
   uint32_t started = millis();
   size_t bytesExpected = (size_t)count * sizeof(CanLogRecord);
@@ -2649,6 +2719,17 @@ void serviceCANLogger() {
                    canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0);
   if (bytesWritten == bytesExpected) {
     canLogFramesWritten += count;
+    if (canLogFramesWritten >= CAN_LOG_MAX_RECORDS) {
+      canLogLimitReached = true;
+      portENTER_CRITICAL(&canMux);
+      canLoggingActive = false;
+      portEXIT_CRITICAL(&canMux);
+      canLoggingStopping = true;
+      addEvent("WARN", "CAN capture reached the maximum file size; finalizing");
+      recordAlwaysDiagnosticEvent(2, 0xC101,
+                                  "CAN capture file size limit reached",
+                                  canLogFramesWritten, CAN_LOG_MAX_FILE_SIZE_BYTES);
+    }
   } else {
     canLogWriteFailures++;
     canLogQueueDrops += count;
@@ -2668,7 +2749,15 @@ void serviceCANLogger() {
     canLoggingStopping = true;
   }
   sdOperationActive = false;
-  if (canLoggingStopping && uxQueueMessagesWaiting(canLogQueue) == 0) stopCANLogging(true);
+
+  if (canLogLimitReached) {
+    // The next service pass performs the in-flight enqueue barrier and removes
+    // records that arrived after the final permitted record.
+    return;
+  }
+  if (canLoggingStopping && uxQueueMessagesWaiting(canLogQueue) == 0) {
+    stopCANLogging(true);
+  }
 }
 
 bool stopCANLogging(bool reportResult) {
@@ -2718,6 +2807,13 @@ void printCANLoggingStatus() {
   Serial.print(F("File:                 ")); Serial.println(canLogCurrentPath[0] ? canLogCurrentPath : "None");
   Serial.print(F("Format version:       ")); Serial.println(CAN_LOG_FORMAT_VERSION);
   Serial.print(F("Record size:          ")); Serial.print(sizeof(CanLogRecord)); Serial.println(F(" bytes"));
+  Serial.print(F("Maximum file size:    ")); Serial.print(CAN_LOG_MAX_FILE_SIZE_BYTES); Serial.println(F(" bytes"));
+  Serial.print(F("Maximum records:      ")); Serial.println(CAN_LOG_MAX_RECORDS);
+  Serial.print(F("Current file size:    "));
+  Serial.print(sizeof(CanLogFileHeader) + (uint64_t)canLogFramesWritten * sizeof(CanLogRecord));
+  Serial.println(F(" bytes"));
+  Serial.print(F("Size limit reached:   ")); Serial.println(canLogLimitReached ? F("YES") : F("NO"));
+  Serial.print(F("Frames beyond limit:  ")); Serial.println(canLogLimitDiscardedFrames);
   Serial.print(F("Frames queued:        ")); Serial.println(canLogFramesQueued);
   Serial.print(F("Frames written:       ")); Serial.println(canLogFramesWritten);
   Serial.print(F("Queue depth:          ")); Serial.println(canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0);
@@ -2737,6 +2833,13 @@ String makeCANLoggingJson() {
   json += "\"file\":\"" + jsonEscape(String(canLogCurrentPath)) + "\",";
   json += "\"formatVersion\":" + String(CAN_LOG_FORMAT_VERSION) + ",";
   json += "\"recordSize\":" + String(sizeof(CanLogRecord)) + ",";
+  json += "\"maxFileSizeBytes\":" + String(CAN_LOG_MAX_FILE_SIZE_BYTES) + ",";
+  json += "\"maxRecords\":" + String(CAN_LOG_MAX_RECORDS) + ",";
+  json += "\"currentFileSizeBytes\":" +
+          String((uint32_t)(sizeof(CanLogFileHeader) +
+                            (uint64_t)canLogFramesWritten * sizeof(CanLogRecord))) + ",";
+  json += "\"limitReached\":" + String(canLogLimitReached ? "true" : "false") + ",";
+  json += "\"limitDiscardedFrames\":" + String(canLogLimitDiscardedFrames) + ",";
   json += "\"framesQueued\":" + String(canLogFramesQueued) + ",";
   json += "\"framesWritten\":" + String(canLogFramesWritten) + ",";
   json += "\"queueDepth\":" + String(canLogQueue ? uxQueueMessagesWaiting(canLogQueue) : 0) + ",";
@@ -5175,12 +5278,12 @@ async function refreshLogging(){
     captureAccessPaused=!!(s.active||s.stopping);
     if(captureAccessPaused) showCaptureFilePause();
     else if(wasPaused) refreshFiles();
-    setText('logState',s.active?'RECORDING':(s.stopping?'STOPPING / DRAINING':'STOPPED'));
+    setText('logState',s.active?'RECORDING':(s.stopping?'STOPPING / DRAINING':(s.limitReached?'LIMIT REACHED / FINALIZED':'STOPPED')));
     setText('logFile',s.file||'None');
-    setText('logFrames',s.framesQueued+' / '+s.framesWritten);
+    setText('logFrames',s.framesQueued+' / '+s.framesWritten+' (max '+s.maxRecords+')');
     setText('logQueue',s.queueDepth+' / '+s.queueHighWater);
     setText('logDrops',s.queueDrops+' / '+s.writeFailures);
-    setText('logTiming',s.lastWriteMs+' / '+s.maxWriteMs+' ms');
+    setText('logTiming',s.lastWriteMs+' / '+s.maxWriteMs+' ms; file '+s.currentFileSizeBytes+' / '+s.maxFileSizeBytes+' bytes');
   }catch(e){setText('logState','Unavailable: '+e.message);}
 }
 async function startCapture(){
