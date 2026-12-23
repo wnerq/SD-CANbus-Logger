@@ -1,10 +1,22 @@
 /*
   SD-CANbus-Logger.ino
-  Firmware: V17
+  Firmware: V23
 
   Project: SD-CANbus-Logger
   Target: ESP32-D0WD-V3-based CAN logger hardware
   Framework target: Arduino-ESP32 3.3.x / ESP-IDF 5.x
+
+  V23 purpose:
+    - Keep dashboard HTML in flash and stream it without a page-sized heap
+      String, preventing empty root responses under heap pressure.
+    - Preserve V22 OBD-II support and receive queue handling.
+
+  V18 purpose:
+    - Preserve V17 infrastructure and add controlled CAN transmission.
+    - Add one-shot/cyclic frame transmission, validation, self-reception, and
+      no-ACK bench-test mode, returning to listen-only when TX stops.
+    - Record successful transmitted frames in V2 captures using a direction bit.
+    - Add the CAN Transmit page and independent Add Frame configuration panels.
 
   V17 purpose:
     - Preserve V16 CAN logging, rotation, file management, and transfer behavior.
@@ -183,7 +195,7 @@
 // -----------------------------------------------------------------------------
 
 static const char PROJECT_NAME[] = "SD-CANbus-Logger";
-static const char FIRMWARE_VERSION[] = "V17";
+static const char FIRMWARE_VERSION[] = "V23";
 static const char BUILD_LABEL[] = __DATE__ " " __TIME__;
 
 static const char WIFI_AP_SSID[] = "SD-CANbus-Logger";
@@ -206,11 +218,12 @@ static const int SD_MISO_PIN = 2;
 static const int CAN_RX_PIN = 26;
 static const int CAN_TX_PIN = 27;
 static const uint32_t CAN_BITRATE = 250000;
+volatile uint32_t canCurrentBitrate = CAN_BITRATE;
 static const uint16_t CAN_RX_DRIVER_QUEUE_LENGTH = 64;
 static const uint8_t CAN_FRAME_HISTORY_SIZE = 32;
 static const uint16_t CAN_LOG_QUEUE_LENGTH = 512;
 static const uint8_t CAN_LOG_BATCH_RECORDS = 32;
-static const uint16_t CAN_LOG_FORMAT_VERSION = 1;
+static const uint16_t CAN_LOG_FORMAT_VERSION = 2;
 static const uint16_t CAN_RX_TASK_STACK_BYTES = 4096;
 static const UBaseType_t CAN_RX_TASK_PRIORITY = 3;
 static const BaseType_t CAN_RX_TASK_CORE = 1;
@@ -271,6 +284,8 @@ struct CanFrameRecord {
   uint8_t data[8];
   bool extended;
   bool remote;
+  bool transmitted;
+  bool selfReceived;
 };
 
 // On-card binary format. All fields are written in the ESP32's little-endian
@@ -290,7 +305,7 @@ struct CanLogFileHeader {
 struct CanLogRecord {
   uint64_t timestampUs;
   uint32_t identifier;
-  uint8_t flags;              // bit 0 extended, bit 1 remote
+  uint8_t flags;              // bit 0 extended, bit 1 remote, bit 2 TX (V2)
   uint8_t dlc;
   uint8_t data[8];
 };
@@ -493,7 +508,17 @@ enum DiagnosticRecordId : uint16_t {
   DIAG_ID_MDNS_START_FAILURES,
   DIAG_ID_MDNS_SERVICE_ADD_FAILURES,
   DIAG_ID_MDNS_INTERFACE_CHANGES,
-  DIAG_ID_MDNS_LIFECYCLE_EVENTS
+  DIAG_ID_MDNS_LIFECYCLE_EVENTS,
+  DIAG_ID_ROOT_HTML_BUILD_US,
+  DIAG_ID_ROOT_RESPONSE_SEND_US,
+  DIAG_ID_ROOT_BODY_BYTES,
+  DIAG_ID_ROOT_HEADER_WRITE_US,
+  DIAG_ID_ROOT_HEADER_BYTES_REQUESTED,
+  DIAG_ID_ROOT_HEADER_BYTES_ACCEPTED,
+  DIAG_ID_ROOT_BODY_WRITE_US,
+  DIAG_ID_ROOT_BODY_BYTES_REQUESTED,
+  DIAG_ID_ROOT_BODY_BYTES_ACCEPTED,
+  DIAG_ID_ROOT_WRITE_CALLS
 };
 
 #pragma pack(push, 1)
@@ -615,7 +640,78 @@ static const uint32_t DIAGNOSTIC_LED_PHASE_MS = 100;
 // Runtime objects
 // -----------------------------------------------------------------------------
 
-WebServer server(80);
+// WebServer ignores the return values from its header/body socket writes.
+// Intercept only GET / so diagnostics can compare requested bytes with bytes
+// accepted by NetworkClient without changing the framework write behavior.
+class InstrumentedWebServer : public WebServer {
+public:
+  using WebServer::WebServer;
+
+  void beginRootResponseTrace() {
+    rootTraceActive = true;
+    rootWriteIndex = 0;
+    rootWriteCalls = 0;
+    rootHeaderRequested = rootHeaderAccepted = rootHeaderDurationUs = 0;
+    rootBodyRequested = rootBodyAccepted = rootBodyDurationUs = 0;
+  }
+
+  void endRootResponseTrace() { rootTraceActive = false; }
+  uint32_t rootHeaderRequestedBytes() const { return rootHeaderRequested; }
+  uint32_t rootHeaderAcceptedBytes() const { return rootHeaderAccepted; }
+  uint32_t rootHeaderWriteDurationUs() const { return rootHeaderDurationUs; }
+  uint32_t rootBodyRequestedBytes() const { return rootBodyRequested; }
+  uint32_t rootBodyAcceptedBytes() const { return rootBodyAccepted; }
+  uint32_t rootBodyWriteDurationUs() const { return rootBodyDurationUs; }
+  uint32_t rootWriteCallCount() const { return rootWriteCalls; }
+
+protected:
+  size_t _currentClientWrite(const char *buffer, size_t length) override {
+    if (!rootTraceActive) return WebServer::_currentClientWrite(buffer, length);
+
+    uint32_t startedUs = micros();
+    size_t accepted = WebServer::_currentClientWrite(buffer, length);
+    uint32_t durationUs = micros() - startedUs;
+    recordRootWrite(length, accepted, durationUs);
+    return accepted;
+  }
+
+  size_t _currentClientWrite_P(PGM_P buffer, size_t length) override {
+    if (!rootTraceActive) return WebServer::_currentClientWrite_P(buffer, length);
+
+    uint32_t startedUs = micros();
+    size_t accepted = WebServer::_currentClientWrite_P(buffer, length);
+    uint32_t durationUs = micros() - startedUs;
+    recordRootWrite(length, accepted, durationUs);
+    return accepted;
+  }
+
+private:
+  void recordRootWrite(size_t requested, size_t accepted, uint32_t durationUs) {
+    if (rootWriteIndex == 0) {
+      rootHeaderRequested = requested;
+      rootHeaderAccepted = accepted;
+      rootHeaderDurationUs = durationUs;
+    } else {
+      rootBodyRequested += requested;
+      rootBodyAccepted += accepted;
+      rootBodyDurationUs += durationUs;
+    }
+    rootWriteIndex++;
+    rootWriteCalls++;
+  }
+
+  bool rootTraceActive = false;
+  uint8_t rootWriteIndex = 0;
+  uint32_t rootWriteCalls = 0;
+  uint32_t rootHeaderRequested = 0;
+  uint32_t rootHeaderAccepted = 0;
+  uint32_t rootHeaderDurationUs = 0;
+  uint32_t rootBodyRequested = 0;
+  uint32_t rootBodyAccepted = 0;
+  uint32_t rootBodyDurationUs = 0;
+};
+
+InstrumentedWebServer server(80);
 Preferences preferences;
 Preferences diagnosticPreferences;
 
@@ -745,6 +841,41 @@ uint32_t canLogLastFlushMs = 0;
 bool canRecoveryRequested = false;
 bool canRxTaskStarted = false;
 bool canRxTaskRunning = false;
+volatile bool canRxPauseRequested = false;
+volatile bool canRxPaused = false;
+bool canReconfiguring = false;
+
+// V18 transmit controller. The TWAI driver is installed in listen-only mode
+// until an operator explicitly starts TX. Mode changes are performed by the
+// loop task after the RX task acknowledges a pause.
+bool canTxActive = false;
+bool canTxCyclic = false;
+bool canTxSelfReception = false;
+bool canTxNoAck = false;
+bool canTxModeConfigured = false;
+bool canTxConfiguredNoAck = false;
+bool canTxPending = false;
+uint32_t canTxPendingSinceMs = 0;
+bool canTxStopRequested = false;
+bool canTxFailureLatched = false;
+bool canTxModeChangePending = false;
+uint32_t canTxIdentifier = 0;
+uint8_t canTxDlc = 8;
+uint8_t canTxData[8] = {0};
+bool canTxExtended = false;
+uint32_t canTxRateHz = 10;
+uint32_t canTxIntervalUs = 100000;
+uint64_t canTxNextDueUs = 0;
+uint32_t canTxSubmitted = 0;
+uint32_t canTxSucceeded = 0;
+uint32_t canTxFailed = 0;
+uint32_t canTxBusy = 0;
+uint32_t canTxLastError = 0;
+uint64_t canTxLastSuccessUs = 0;
+uint32_t canTxLastDurationUs = 0;
+uint32_t canTxModeChanges = 0;
+char canTxState[24] = "DISABLED";
+
 TaskHandle_t canRxTaskHandle = nullptr;
 String canStateText = "NOT INITIALIZED";
 uint32_t canInitAttempts = 0;
@@ -756,6 +887,14 @@ uint32_t canRecoveryAttempts = 0;
 uint32_t canRxQueueFullCount = 0;
 uint32_t canReceiveErrors = 0;
 uint32_t canFramesReceived = 0;
+uint32_t canFramesTransmitted = 0;
+uint32_t canSelfReceivedCount = 0;
+volatile bool canTxEchoPending = false;
+uint64_t canTxEchoTimestampUs = 0;
+uint32_t canTxEchoIdentifier = 0;
+uint8_t canTxEchoDlc = 0;
+uint8_t canTxEchoData[8] = {0};
+bool canTxEchoExtended = false;
 uint32_t canStandardFrames = 0;
 uint32_t canExtendedFrames = 0;
 uint32_t canRemoteFrames = 0;
@@ -776,6 +915,28 @@ CanFrameRecord canFrameHistory[CAN_FRAME_HISTORY_SIZE];
 uint8_t canFrameHistoryHead = 0;
 uint8_t canFrameHistoryCount = 0;
 portMUX_TYPE canMux = portMUX_INITIALIZER_UNLOCKED;
+
+// OBD-II session state. All CAN reads continue through canReceiveTask; the
+// web loop advances requests and parses bounded response frames.
+struct ObdPidValue { uint8_t pid; uint8_t length; uint8_t bytes[4]; bool valid; };
+static const uint8_t OBD_PID_VALUE_COUNT = 32;
+ObdPidValue obdPidValues[OBD_PID_VALUE_COUNT] = {};
+QueueHandle_t obdRxQueue = nullptr;
+volatile bool obdEnabled = false, obdPolling = false, obdAutoLogging = false;
+volatile bool obdStartRequested = false, obdStopRequested = false;
+uint32_t obdPollIntervalMs = 1000, obdNextPollMs = 0;
+uint32_t obdBitrate = 0;
+char obdState[24] = "OFF";
+char obdLastError[96] = "";
+uint8_t obdService = 0, obdPid = 0, obdScanGroup = 0;
+uint8_t obdResp[64] = {}, obdRespLength = 0, obdRespExpected = 0, obdRespNextSeq = 1;
+uint32_t obdResponseId = 0x7E8, obdDeadlineMs = 0;
+uint8_t obdDtcMode = 0;
+char obdDtcJson[1024] = "[]";
+bool obdRequestPending = false, obdFrameComplete = false;
+bool obdInitialRead = false;
+bool obdSupported[256] = {};
+char obdDtcCurrent[640]="[]", obdDtcPending[640]="[]", obdDtcPermanent[640]="[]";
 
 String configuredStaSsid;
 String configuredStaPassword;  // Never printed or returned by an endpoint.
@@ -842,6 +1003,22 @@ char httpLastRoute[80] = "none";
 uint16_t httpLastStatusCode = 0;
 char httpMaxRoute[80] = "none";
 uint16_t httpMaxStatusCode = 0;
+uint32_t httpRootLastBuildUs = 0;
+uint32_t httpRootMaxBuildUs = 0;
+uint32_t httpRootLastSendUs = 0;
+uint32_t httpRootMaxSendUs = 0;
+uint32_t httpRootLastBodyBytes = 0;
+uint32_t httpRootMaxBodyBytes = 0;
+uint16_t httpRootLastStatusCode = 0;
+uint32_t httpRootLastHeaderRequestedBytes = 0;
+uint32_t httpRootLastHeaderAcceptedBytes = 0;
+uint32_t httpRootLastHeaderWriteUs = 0;
+uint32_t httpRootMaxHeaderWriteUs = 0;
+uint32_t httpRootLastBodyRequestedBytes = 0;
+uint32_t httpRootLastBodyAcceptedBytes = 0;
+uint32_t httpRootLastBodyWriteUs = 0;
+uint32_t httpRootMaxBodyWriteUs = 0;
+uint32_t httpRootLastWriteCalls = 0;
 
 uint32_t loopCount = 0;
 uint32_t loopLastDurationUs = 0;
@@ -1000,6 +1177,21 @@ void handleCANLoggingStop();
 void handleCANLoggingConfig();
 void updateCANState();
 void canReceiveTask(void *parameter);
+void serviceCANTx();
+void handleCANTxStatus();
+void handleCANTxStart();
+void handleCANTxStop();
+String makeCANTxJson();
+bool reconfigureTWAI(twai_mode_t mode);
+bool reconfigureTWAI(twai_mode_t mode, uint32_t bitrate);
+void serviceOBD();
+void handleOBDStatus();
+void handleOBDStart();
+void handleOBDStop();
+void handleOBDCodes();
+String makeOBDJson();
+void enqueueCANTxLogRecord();
+void clearCANTxEchoExpectation();
 void printCANFrames(uint8_t requestedCount);
 String makeCANFramesJson();
 const char *getCANStateText();
@@ -1024,7 +1216,8 @@ String makeEventsJson();
 String makeHttpErrorsJson();
 String makeLoopEventsJson();
 String makeFaultsJson();
-String htmlPage();
+size_t dashboardHtmlLength();
+void sendDashboardHtml();
 
 void serviceSerial();
 bool enqueueDeferredSerialCommand(const char *command);
@@ -1199,6 +1392,8 @@ void loop() {
   updateWiFiState();
   serviceWiFiScan();
   updateCANState();
+  serviceCANTx();
+  serviceOBD();
   startMDNSIfNeeded();
   serviceFaultLog();  // Diagnostic fault records retain priority over bulk CAN capture writes.
   serviceCANLogger();
@@ -1338,6 +1533,16 @@ const char *diagnosticRecordName(uint16_t recordId) {
     case DIAG_ID_MDNS_SERVICE_ADD_FAILURES: return "MDNS_SERVICE_ADD_FAILURES";
     case DIAG_ID_MDNS_INTERFACE_CHANGES: return "MDNS_INTERFACE_CHANGES";
     case DIAG_ID_MDNS_LIFECYCLE_EVENTS: return "MDNS_LIFECYCLE_EVENTS";
+    case DIAG_ID_ROOT_HTML_BUILD_US: return "ROOT_HTML_BUILD_US";
+    case DIAG_ID_ROOT_RESPONSE_SEND_US: return "ROOT_RESPONSE_SEND_US";
+    case DIAG_ID_ROOT_BODY_BYTES: return "ROOT_BODY_BYTES";
+    case DIAG_ID_ROOT_HEADER_WRITE_US: return "ROOT_HEADER_WRITE_US";
+    case DIAG_ID_ROOT_HEADER_BYTES_REQUESTED: return "ROOT_HEADER_BYTES_REQUESTED";
+    case DIAG_ID_ROOT_HEADER_BYTES_ACCEPTED: return "ROOT_HEADER_BYTES_ACCEPTED";
+    case DIAG_ID_ROOT_BODY_WRITE_US: return "ROOT_BODY_WRITE_US";
+    case DIAG_ID_ROOT_BODY_BYTES_REQUESTED: return "ROOT_BODY_BYTES_REQUESTED";
+    case DIAG_ID_ROOT_BODY_BYTES_ACCEPTED: return "ROOT_BODY_BYTES_ACCEPTED";
+    case DIAG_ID_ROOT_WRITE_CALLS: return "ROOT_WRITE_CALLS";
     default: return "UNKNOWN";
   }
 }
@@ -1388,6 +1593,21 @@ const char *diagnosticRecordDetail(const DiagnosticRecord &record) {
     }
   }
   if (record.recordId == DIAG_ID_BOOT) return "firmware boot/enable marker";
+  if (record.recordId == DIAG_ID_ROOT_HTML_BUILD_US ||
+      record.recordId == DIAG_ID_ROOT_RESPONSE_SEND_US ||
+      record.recordId == DIAG_ID_ROOT_BODY_BYTES ||
+      record.recordId == DIAG_ID_ROOT_HEADER_WRITE_US ||
+      record.recordId == DIAG_ID_ROOT_HEADER_BYTES_REQUESTED ||
+      record.recordId == DIAG_ID_ROOT_HEADER_BYTES_ACCEPTED ||
+      record.recordId == DIAG_ID_ROOT_BODY_WRITE_US ||
+      record.recordId == DIAG_ID_ROOT_BODY_BYTES_REQUESTED ||
+      record.recordId == DIAG_ID_ROOT_BODY_BYTES_ACCEPTED ||
+      record.recordId == DIAG_ID_ROOT_WRITE_CALLS) {
+    if (record.context == diagnosticStringHash("/")) {
+      return "route=/; flags=http_status";
+    }
+    return "flags=http_status";
+  }
   return "";
 }
 
@@ -1592,6 +1812,16 @@ bool requestDiagnosticCapture(const char *reason, bool automatic) {
   diagnosticCaptureSummary += "http_requests," + String(httpRequests) + "\r\n";
   diagnosticCaptureSummary += "http_max_duration_us," + String(httpMaxDurationUs) + "\r\n";
   diagnosticCaptureSummary += "http_max_route," + String(httpMaxRoute) + "\r\n";
+  diagnosticCaptureSummary += "http_root_last_build_us," + String(httpRootLastBuildUs) + "\r\n";
+  diagnosticCaptureSummary += "http_root_last_send_us," + String(httpRootLastSendUs) + "\r\n";
+  diagnosticCaptureSummary += "http_root_last_body_bytes," + String(httpRootLastBodyBytes) + "\r\n";
+  diagnosticCaptureSummary += "http_root_header_requested_bytes," + String(httpRootLastHeaderRequestedBytes) + "\r\n";
+  diagnosticCaptureSummary += "http_root_header_accepted_bytes," + String(httpRootLastHeaderAcceptedBytes) + "\r\n";
+  diagnosticCaptureSummary += "http_root_header_write_us," + String(httpRootLastHeaderWriteUs) + "\r\n";
+  diagnosticCaptureSummary += "http_root_body_requested_bytes," + String(httpRootLastBodyRequestedBytes) + "\r\n";
+  diagnosticCaptureSummary += "http_root_body_accepted_bytes," + String(httpRootLastBodyAcceptedBytes) + "\r\n";
+  diagnosticCaptureSummary += "http_root_body_write_us," + String(httpRootLastBodyWriteUs) + "\r\n";
+  diagnosticCaptureSummary += "http_root_write_calls," + String(httpRootLastWriteCalls) + "\r\n";
   diagnosticCaptureSummary += "loop_max_duration_us," + String(loopMaxDurationUs) + "\r\n";
   diagnosticCaptureSummary += "loop_max_gap_us," + String(loopMaxGapUs) + "\r\n";
   diagnosticCaptureSummary += "loop_threshold_ms," + String(loopDiagnosticThresholdMs) + "\r\n";
@@ -2670,7 +2900,8 @@ void initializeCANController() {
   general.tx_queue_len = 0;
   general.alerts_enabled = TWAI_ALERT_RX_QUEUE_FULL | TWAI_ALERT_BUS_OFF |
                            TWAI_ALERT_RECOVERY_IN_PROGRESS | TWAI_ALERT_BUS_RECOVERED |
-                           TWAI_ALERT_BUS_ERROR | TWAI_ALERT_ARB_LOST;
+                           TWAI_ALERT_BUS_ERROR | TWAI_ALERT_ARB_LOST |
+                           TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_TX_FAILED;
   twai_timing_config_t timing = TWAI_TIMING_CONFIG_250KBITS();
   twai_filter_config_t filter = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 
@@ -2699,6 +2930,7 @@ void initializeCANController() {
 
   canInitialized = true;
   canLogQueue = xQueueCreate(CAN_LOG_QUEUE_LENGTH, sizeof(CanLogRecord));
+  obdRxQueue = xQueueCreate(64, sizeof(CanFrameRecord));
   if (!canLogQueue) {
     Serial.println(F("[CAN LOG] ERROR: could not allocate bounded logging queue; CAN reception will continue without SD logging."));
     addEvent("ERROR", "CAN logging queue allocation failed");
@@ -2717,7 +2949,7 @@ void initializeCANController() {
   }
 
   canRxTaskStarted = true;
-  canStateText = "RUNNING - LISTEN ONLY";
+  canStateText = canTxModeConfigured ? (canTxConfiguredNoAck ? "RUNNING - TX NO-ACK" : "RUNNING - TX NORMAL") : "RUNNING - LISTEN ONLY";
   clearFault(FAULT_CAN_DRIVER, "TWAI controller and receive task initialized successfully");
   addEvent("INFO", "TWAI running at 250 kbit/s in listen-only mode; CAN receive task active");
   Serial.println(F("[CAN] TWAI initialized: 250 kbit/s, LISTEN-ONLY."));
@@ -2739,6 +2971,16 @@ void canReceiveTask(void *parameter) {
 
   uint8_t framesSinceYield = 0;
   for (;;) {
+    if (canRxPauseRequested) {
+      portENTER_CRITICAL(&canMux);
+      canRxPaused = true;
+      portEXIT_CRITICAL(&canMux);
+      while (canRxPauseRequested) vTaskDelay(pdMS_TO_TICKS(1));
+      portENTER_CRITICAL(&canMux);
+      canRxPaused = false;
+      portEXIT_CRITICAL(&canMux);
+      continue;
+    }
     twai_message_t message;
     esp_err_t result = twai_receive(&message, pdMS_TO_TICKS(20));
     if (result == ESP_OK) {
@@ -2755,6 +2997,17 @@ void canReceiveTask(void *parameter) {
       }
 
       portENTER_CRITICAL(&canMux);
+      if (canTxEchoPending && canTxSelfReception &&
+          record.timestampUs >= canTxEchoTimestampUs &&
+          record.timestampUs - canTxEchoTimestampUs <= 20000ULL &&
+          record.identifier == canTxEchoIdentifier &&
+          record.extended == canTxEchoExtended &&
+          record.dataLengthCode == canTxEchoDlc &&
+          (record.remote || memcmp(record.data, canTxEchoData, record.dataLengthCode) == 0)) {
+        record.selfReceived = true;
+        canTxEchoPending = false;
+        canSelfReceivedCount++;
+      }
       canFramesReceived++;
       if (record.extended) canExtendedFrames++;
       else canStandardFrames++;
@@ -2767,9 +3020,14 @@ void canReceiveTask(void *parameter) {
       canFrameHistory[canFrameHistoryHead] = record;
       canFrameHistoryHead = (canFrameHistoryHead + 1) % CAN_FRAME_HISTORY_SIZE;
       canLastFrameTimestampUs = record.timestampUs;
-      bool loggingSnapshot = canLoggingActive;
+      bool obdQueueSnapshot = obdEnabled;
+      bool loggingSnapshot = canLoggingActive && !record.selfReceived;
       if (loggingSnapshot) canLogEnqueueInFlight++;
       portEXIT_CRITICAL(&canMux);
+
+      // FreeRTOS queue operations must stay outside the CAN spinlock. Keep
+      // this optional OBD copy off the high-rate receive path unless enabled.
+      if (obdQueueSnapshot && obdRxQueue) xQueueSend(obdRxQueue, &record, 0);
 
       if (loggingSnapshot && canLogQueue) {
         CanLogRecord diskRecord = {};
@@ -2808,6 +3066,531 @@ void canReceiveTask(void *parameter) {
 }
 
 // -----------------------------------------------------------------------------
+// V18 CAN transmit control
+// -----------------------------------------------------------------------------
+
+bool reconfigureTWAI(twai_mode_t mode) { return reconfigureTWAI(mode, canCurrentBitrate); }
+
+bool reconfigureTWAI(twai_mode_t mode, uint32_t bitrate) {
+  canReconfiguring = true;
+  canRxPauseRequested = true;
+  uint32_t waitStart = millis();
+  while (!canRxPaused && (uint32_t)(millis() - waitStart) < 250) vTaskDelay(1);
+  if (!canRxPaused) {
+    canRxPauseRequested = false;
+    canReconfiguring = false;
+    canTxLastError = (uint32_t)ESP_ERR_TIMEOUT;
+    canTxFailureLatched = true;
+    snprintf(canTxState, sizeof(canTxState), "RX PAUSE TIMEOUT");
+    return false;
+  }
+
+  if (canDriverInstalled) {
+    twai_stop();
+    esp_err_t uninstallResult = twai_driver_uninstall();
+    if (uninstallResult != ESP_OK) {
+      canRxPauseRequested = false;
+      canReconfiguring = false;
+      canTxLastError = (uint32_t)uninstallResult;
+      canTxFailureLatched = true;
+      snprintf(canTxState, sizeof(canTxState), "DRIVER STOP ERROR");
+      return false;
+    }
+    canDriverInstalled = false;
+  }
+
+  twai_general_config_t general = TWAI_GENERAL_CONFIG_DEFAULT(
+      (gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, mode);
+  general.rx_queue_len = CAN_RX_DRIVER_QUEUE_LENGTH;
+  general.tx_queue_len = (mode == TWAI_MODE_LISTEN_ONLY) ? 0 : 8;
+  general.alerts_enabled = TWAI_ALERT_RX_QUEUE_FULL | TWAI_ALERT_BUS_OFF |
+      TWAI_ALERT_RECOVERY_IN_PROGRESS | TWAI_ALERT_BUS_RECOVERED |
+      TWAI_ALERT_BUS_ERROR | TWAI_ALERT_ARB_LOST |
+      TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_TX_FAILED;
+  twai_timing_config_t timing;
+  if (bitrate == 500000) timing = (twai_timing_config_t)TWAI_TIMING_CONFIG_500KBITS();
+  else timing = (twai_timing_config_t)TWAI_TIMING_CONFIG_250KBITS();
+  twai_filter_config_t filter = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  esp_err_t result = twai_driver_install(&general, &timing, &filter);
+  if (result == ESP_OK) {
+    canDriverInstalled = true;
+    result = twai_start();
+  }
+  if (result != ESP_OK) {
+    canTxLastError = (uint32_t)result;
+    if (canDriverInstalled) {
+      twai_driver_uninstall();
+      canDriverInstalled = false;
+    }
+    // Best-effort recovery to passive receive mode if requested mode fails.
+    twai_general_config_t fallback = TWAI_GENERAL_CONFIG_DEFAULT(
+        (gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_LISTEN_ONLY);
+    fallback.rx_queue_len = CAN_RX_DRIVER_QUEUE_LENGTH;
+    fallback.tx_queue_len = 0;
+    fallback.alerts_enabled = TWAI_ALERT_RX_QUEUE_FULL | TWAI_ALERT_BUS_OFF |
+        TWAI_ALERT_RECOVERY_IN_PROGRESS | TWAI_ALERT_BUS_RECOVERED |
+        TWAI_ALERT_BUS_ERROR | TWAI_ALERT_ARB_LOST;
+    if (twai_driver_install(&fallback, &timing, &filter) == ESP_OK) {
+      canDriverInstalled = true;
+      if (twai_start() == ESP_OK) {
+        canTxModeConfigured = false;
+        canInitialized = true;
+        canCurrentBitrate = bitrate;
+      }
+    }
+    canRxPauseRequested = false;
+    canReconfiguring = false;
+    canTxFailureLatched = true;
+    snprintf(canTxState, sizeof(canTxState), "MODE CHANGE ERROR");
+    return false;
+  }
+
+  canTxModeConfigured = (mode != TWAI_MODE_LISTEN_ONLY);
+  canCurrentBitrate = bitrate;
+  canTxConfiguredNoAck = (mode == TWAI_MODE_NO_ACK);
+  canInitialized = true;
+  canRecoveryRequested = false;
+  canBusOffLatched = false;
+  canTxModeChanges++;
+  canRxPauseRequested = false;
+  canReconfiguring = false;
+  if (mode == TWAI_MODE_LISTEN_ONLY) clearCANTxEchoExpectation();
+  addEvent("WARN", "CAN RX task paused for TWAI mode change; a brief receive gap is possible");
+  addEvent("INFO", mode == TWAI_MODE_LISTEN_ONLY ?
+      "TWAI returned to listen-only mode" :
+      (mode == TWAI_MODE_NO_ACK ? "TWAI entered no-ACK transmit test mode" :
+                                  "TWAI entered normal transmit mode"));
+  return true;
+}
+
+void enqueueCANTxLogRecord() {
+  CanLogRecord record = {};
+  record.timestampUs = canTxLastSuccessUs;
+  record.identifier = canTxIdentifier;
+  record.flags = (canTxExtended ? 0x01 : 0) | 0x04;
+  record.dlc = canTxDlc;
+  memcpy(record.data, canTxData, sizeof(record.data));
+  CanFrameRecord history = {};
+  history.timestampUs = canTxLastSuccessUs;
+  history.identifier = canTxIdentifier;
+  history.dataLengthCode = canTxDlc;
+  history.extended = canTxExtended;
+  history.transmitted = true;
+  memcpy(history.data, canTxData, sizeof(history.data));
+  portENTER_CRITICAL(&canMux);
+  canFramesTransmitted++;
+  if (canFrameHistoryCount == CAN_FRAME_HISTORY_SIZE) canHistoryOverwrites++;
+  else canFrameHistoryCount++;
+  canFrameHistory[canFrameHistoryHead] = history;
+  canFrameHistoryHead = (canFrameHistoryHead + 1) % CAN_FRAME_HISTORY_SIZE;
+  portEXIT_CRITICAL(&canMux);
+  if (canLoggingActive && canLogQueue && xQueueSend(canLogQueue, &record, 0) == pdTRUE) {
+    canLogFramesQueued++;
+    UBaseType_t waiting = uxQueueMessagesWaiting(canLogQueue);
+    if (waiting > canLogQueueHighWater) canLogQueueHighWater = waiting;
+  } else if (canLoggingActive && canLogQueue) {
+    canLogQueueDrops++;
+  }
+}
+
+void clearCANTxEchoExpectation() {
+  portENTER_CRITICAL(&canMux);
+  canTxEchoPending = false;
+  portEXIT_CRITICAL(&canMux);
+}
+
+void serviceCANTx() {
+  if (canReconfiguring) return;
+  // Alerts are drained on every main-loop pass, not at the 100 ms status-poll
+  // interval, so configured cyclic rates are not accidentally limited to 10 Hz.
+  uint32_t alerts = 0;
+  if (canDriverInstalled && twai_read_alerts(&alerts, 0) == ESP_OK) {
+    if (alerts & TWAI_ALERT_RX_QUEUE_FULL) {
+      portENTER_CRITICAL(&canMux);
+      canRxQueueFullCount++;
+      portEXIT_CRITICAL(&canMux);
+    }
+    if ((alerts & TWAI_ALERT_TX_SUCCESS) && canTxPending) {
+      canTxPending = false;
+      canTxSucceeded++;
+      canTxLastSuccessUs = (uint64_t)esp_timer_get_time();
+      enqueueCANTxLogRecord();
+      if (!canTxCyclic) {
+        canTxActive = false;
+        canTxStopRequested = true;
+      } else if (canTxActive) {
+        canTxNextDueUs = canTxLastSuccessUs + canTxIntervalUs;
+      }
+    }
+    if ((alerts & TWAI_ALERT_TX_FAILED) && canTxPending) {
+      canTxPending = false;
+      clearCANTxEchoExpectation();
+      canTxFailed++;
+      canTxLastError = (uint32_t)ESP_FAIL;
+      canTxFailureLatched = true;
+      snprintf(canTxState, sizeof(canTxState), "TX FAILED");
+      canTxActive = false;
+      canTxStopRequested = true;
+      addEvent("ERROR", "CAN transmission failed; cyclic transmission stopped");
+    }
+  }
+  if (canTxPending && (uint32_t)(millis() - canTxPendingSinceMs) > 500) {
+    // A normal-mode frame without an external ACK can remain queued for retry.
+    // Bound the wait so STOP remains effective and a failed test is visible.
+    canTxPending = false;
+    clearCANTxEchoExpectation();
+    canTxFailed++;
+    canTxLastError = (uint32_t)ESP_ERR_TIMEOUT;
+    canTxFailureLatched = true;
+    canTxActive = false;
+    canTxStopRequested = true;
+    snprintf(canTxState, sizeof(canTxState), "ACK/TX TIMEOUT");
+    addEvent("WARN", "CAN TX timed out waiting for successful completion; transmission stopped");
+  }
+  if (!canTxActive && !canTxStopRequested && !canTxModeConfigured) return;
+
+  if (canTxActive && !canTxModeConfigured) {
+    snprintf(canTxState, sizeof(canTxState), "SWITCHING MODE");
+    if (!reconfigureTWAI(canTxNoAck ? TWAI_MODE_NO_ACK : TWAI_MODE_NORMAL)) {
+      canTxActive = false;
+      canTxStopRequested = true;
+      return;
+    }
+    canTxNextDueUs = (uint64_t)esp_timer_get_time();
+    snprintf(canTxState, sizeof(canTxState), "TRANSMITTING");
+  }
+
+  if (canTxStopRequested && canRecoveryRequested) return;
+  if (canTxStopRequested && !canTxPending) {
+    canTxStopRequested = false;
+    if (canTxModeConfigured) {
+      snprintf(canTxState, sizeof(canTxState), "RETURNING TO LISTEN");
+      if (reconfigureTWAI(TWAI_MODE_LISTEN_ONLY)) {
+        if (!canTxFailureLatched) snprintf(canTxState, sizeof(canTxState), "STOPPED");
+      } else {
+        snprintf(canTxState, sizeof(canTxState), "STOP ERROR");
+      }
+    } else if (!canTxFailureLatched) {
+      snprintf(canTxState, sizeof(canTxState), "STOPPED");
+    }
+    return;
+  }
+
+  if (!canTxActive || canTxPending || !canTxModeConfigured) return;
+  uint64_t nowUs = (uint64_t)esp_timer_get_time();
+  if ((int64_t)(nowUs - canTxNextDueUs) < 0) return;
+
+  twai_message_t message = {};
+  message.identifier = canTxIdentifier;
+  message.extd = canTxExtended ? 1 : 0;
+  message.rtr = 0;
+  message.data_length_code = canTxDlc;
+  message.self = canTxSelfReception ? 1 : 0;
+  memcpy(message.data, canTxData, sizeof(message.data));
+  if (canTxSelfReception) {
+    portENTER_CRITICAL(&canMux);
+    canTxEchoPending = true;
+    canTxEchoTimestampUs = nowUs;
+    canTxEchoIdentifier = canTxIdentifier;
+    canTxEchoDlc = canTxDlc;
+    canTxEchoExtended = canTxExtended;
+    memcpy(canTxEchoData, canTxData, sizeof(canTxEchoData));
+    portEXIT_CRITICAL(&canMux);
+  }
+  esp_err_t result = twai_transmit(&message, 0);
+  if (result == ESP_OK) {
+    canTxPending = true;
+    canTxPendingSinceMs = millis();
+    canTxSubmitted++;
+    canTxLastDurationUs = (uint32_t)((uint64_t)esp_timer_get_time() - nowUs);
+  } else if (result == ESP_ERR_TIMEOUT) {
+    if (canTxSelfReception) clearCANTxEchoExpectation();
+    canTxBusy++;
+    canTxNextDueUs = nowUs + 1000;
+  } else {
+    if (canTxSelfReception) clearCANTxEchoExpectation();
+    canTxLastError = (uint32_t)result;
+    canTxFailed++;
+    canTxFailureLatched = true;
+    canTxActive = false;
+    canTxStopRequested = true;
+    snprintf(canTxState, sizeof(canTxState), "QUEUE ERROR");
+    addEvent("ERROR", "TWAI rejected CAN transmit request");
+  }
+}
+
+String makeCANTxJson() {
+  String json = "{\"active\":" + String(canTxActive ? "true" : "false");
+  json += ",\"state\":\"" + String(canTxState) + "\"";
+  json += ",\"mode\":\"" + String(canTxModeConfigured ? (canTxConfiguredNoAck ? "NO_ACK_TEST" : "NORMAL") : "LISTEN_ONLY") + "\"";
+  json += ",\"pending\":" + String(canTxPending ? "true" : "false");
+  json += ",\"id\":" + String(canTxIdentifier);
+  json += ",\"extended\":" + String(canTxExtended ? "true" : "false");
+  json += ",\"dlc\":" + String(canTxDlc);
+  json += ",\"rateHz\":" + String(canTxRateHz);
+  json += ",\"cyclic\":" + String(canTxCyclic ? "true" : "false");
+  json += ",\"selfReception\":" + String(canTxSelfReception ? "true" : "false");
+  json += ",\"noAck\":" + String(canTxNoAck ? "true" : "false");
+  json += ",\"submitted\":" + String(canTxSubmitted);
+  json += ",\"succeeded\":" + String(canTxSucceeded);
+  json += ",\"failed\":" + String(canTxFailed);
+  json += ",\"busy\":" + String(canTxBusy);
+  json += ",\"lastError\":" + String(canTxLastError);
+  json += ",\"modeChanges\":" + String(canTxModeChanges) + "}";
+  return json;
+}
+
+void handleCANTxStatus() {
+  uint32_t started = micros();
+  sendHttpResponse(200, "application/json", makeCANTxJson());
+  recordHttp("GET", "/api/tx", started, 200);
+}
+
+void handleCANTxStart() {
+  uint32_t started = micros();
+  bool valid = canInitialized && canRxTaskStarted && !obdEnabled && !obdStartRequested && !canTxActive &&
+      !canTxPending && !canTxModeConfigured && !canLoggingStopping && !canLogRotating;
+  String idText = server.arg("id");
+  char *idEnd = nullptr;
+  unsigned long parsedId = strtoul(idText.c_str(), &idEnd, 0);
+  uint32_t id = (uint32_t)parsedId;
+  String extendedText = server.arg("extended");
+  String dlcText = server.arg("dlc");
+  String rateText = server.arg("rate");
+  String cyclicText = server.arg("cyclic");
+  String selfText = server.arg("self");
+  String noAckText = server.arg("noAck");
+  char *dlcEnd = nullptr;
+  char *rateEnd = nullptr;
+  unsigned long parsedDlc = strtoul(dlcText.c_str(), &dlcEnd, 10);
+  unsigned long parsedRate = strtoul(rateText.c_str(), &rateEnd, 10);
+  bool extended = extendedText == "1";
+  uint32_t dlc = (uint32_t)parsedDlc;
+  uint32_t rate = (uint32_t)parsedRate;
+  bool cyclic = cyclicText == "1";
+  bool self = selfText == "1";
+  bool noAck = noAckText == "1";
+  uint32_t maxId = extended ? 0x1FFFFFFFUL : 0x7FFUL;
+  if (!idText.length() || idEnd == idText.c_str() || *idEnd != '\0' ||
+      parsedId > maxId || (extendedText != "0" && extendedText != "1") ||
+      !dlcText.length() || dlcEnd == dlcText.c_str() || *dlcEnd != '\0' || dlc > 8 ||
+      !rateText.length() || rateEnd == rateText.c_str() || *rateEnd != '\0' || rate < 1 || rate > 1000 ||
+      (cyclicText != "0" && cyclicText != "1") ||
+      (selfText != "0" && selfText != "1") ||
+      (noAckText != "0" && noAckText != "1")) valid = false;
+  uint8_t bytes[8] = {0};
+  for (uint8_t i = 0; i < 8; ++i) {
+    String key = "b" + String(i);
+    String value = server.arg(key);
+    char *end = nullptr;
+    unsigned long parsed = strtoul(value.c_str(), &end, 10);
+    if (!value.length() || end == value.c_str() || *end != '\0' || parsed > 255) valid = false;
+    bytes[i] = (uint8_t)parsed;
+  }
+  if (valid) {
+    canTxIdentifier = id;
+    canTxExtended = extended;
+    canTxDlc = (uint8_t)dlc;
+    memcpy(canTxData, bytes, sizeof(bytes));
+    canTxRateHz = rate;
+    canTxIntervalUs = 1000000UL / rate;
+    canTxCyclic = cyclic;
+    canTxSelfReception = self;
+    canTxNoAck = noAck;
+    canTxPending = false;
+    canTxStopRequested = false;
+    canTxSubmitted = canTxSucceeded = canTxFailed = canTxBusy = 0;
+    canTxLastError = 0;
+    canTxFailureLatched = false;
+    clearCANTxEchoExpectation();
+    canTxActive = true;
+    snprintf(canTxState, sizeof(canTxState), "START REQUESTED");
+    addEvent("WARN", noAck ? "CAN TX started in no-ACK bench-test mode" : "CAN TX started in normal ACK-required mode");
+  }
+  String response = valid ? makeCANTxJson() : String("{\"error\":\"Invalid TX configuration, CAN unavailable, or another TX is active\"}");
+  sendHttpResponse(valid ? 202 : 409, "application/json", response);
+  recordHttp("POST", "/api/tx/start", started, valid ? 202 : 409);
+}
+
+void handleCANTxStop() {
+  uint32_t started = micros();
+  bool accepted = canTxActive || canTxPending || canTxModeConfigured;
+  canTxActive = false;
+  canTxStopRequested = accepted;
+  if (!accepted) snprintf(canTxState, sizeof(canTxState), "STOPPED");
+  sendHttpResponse(accepted ? 202 : 200, "application/json", makeCANTxJson());
+  recordHttp("POST", "/api/tx/stop", started, accepted ? 202 : 200);
+}
+
+// -----------------------------------------------------------------------------
+// OBD-II over ISO-TP. Requests share the existing serialized TX controller;
+// responses are consumed from the copy made by the dedicated CAN RX task.
+static const uint8_t OBD_POLL_PIDS[] = {0x01,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10,0x11,0x1F,0x21,0x2F,0x33,0x42,0x46,0x49,0x4C,0x5C};
+static const char *obdPidNames[] = {"Monitor status","Fuel system status","Calculated engine load","Coolant temperature","Short fuel trim bank 1","Long fuel trim bank 1","Short fuel trim bank 2","Long fuel trim bank 2","Fuel pressure","Intake manifold pressure","Engine RPM","Vehicle speed","Timing advance","Intake air temperature","MAF air flow","Throttle position","Run time since start","Distance with MIL on","Fuel level","Barometric pressure","Control module voltage","Ambient air temperature","Accelerator pedal position","Commanded throttle actuator","Engine oil temperature"};
+uint8_t obdPollIndex = 0;
+bool obdFlowControlNeeded = false;
+
+void obdTransmit(uint32_t id, const uint8_t *data, uint8_t length) {
+  if (canTxActive || canTxPending || canTxStopRequested || canTxModeConfigured) return;
+  canTxIdentifier=id; canTxExtended=false; canTxDlc=8; canTxSelfReception=false;
+  canTxNoAck=false; canTxCyclic=false; canTxIntervalUs=1000000;
+  memset(canTxData,0x55,sizeof(canTxData));
+  memcpy(canTxData,data,length>8?8:length);
+  canTxActive=true; canTxStopRequested=false; canTxFailureLatched=false;
+  snprintf(canTxState,sizeof(canTxState),"OBD REQUEST");
+  canTxNextDueUs=(uint64_t)esp_timer_get_time();
+}
+
+void obdSendRequest(uint8_t service, uint8_t pid) {
+  uint8_t data[8]={0x02,service,pid,0,0,0,0,0};
+  if(service!=1){data[0]=1;data[2]=0;}
+  obdService=service; obdPid=pid; obdResponseId=0x7E8;
+  obdRespLength=obdRespExpected=0; obdFrameComplete=false; obdFlowControlNeeded=false;
+  obdTransmit(0x7DF,data,8); obdRequestPending=true;
+  snprintf(obdState,sizeof(obdState),"REQUESTING");
+}
+
+bool obdResponseMatchesRequest() {
+  if(obdRespLength<2)return false;
+  if(obdResp[0]==0x7F)return obdResp[1]==obdService;
+  if(obdResp[0]!=(uint8_t)(obdService+0x40))return false;
+  return obdService!=1 || (obdRespLength>=2 && obdResp[1]==obdPid);
+}
+
+void obdAcceptFrame(const CanFrameRecord &f) {
+  if (!obdEnabled || f.extended || f.remote || f.identifier<0x7E8 || f.identifier>0x7EF || f.dataLengthCode<2) return;
+  uint8_t type=f.data[0]>>4;
+  if (type==0) {
+    uint8_t n=f.data[0]&0x0F; if (n>f.dataLengthCode-1) return;
+    obdResponseId=f.identifier; obdRespLength=n; memcpy(obdResp,f.data+1,n);
+    obdFrameComplete=obdResponseMatchesRequest();
+  } else if (type==1 && f.dataLengthCode==8) {
+    obdResponseId=f.identifier; obdRespExpected=((f.data[0]&0x0F)<<8)|f.data[1];
+    obdRespLength=6; memcpy(obdResp,f.data+2,6); obdRespNextSeq=1; obdFlowControlNeeded=true;
+  } else if (type==2 && obdRespExpected && (f.data[0]&0x0F)==obdRespNextSeq) {
+    uint8_t n=(uint8_t)min((uint16_t)7,(uint16_t)(obdRespExpected-obdRespLength));
+    if (obdRespLength+n<=sizeof(obdResp)) { memcpy(obdResp+obdRespLength,f.data+1,n); obdRespLength+=n; obdRespNextSeq=(obdRespNextSeq+1)&0x0F; }
+    if (obdRespLength>=obdRespExpected) { obdRespLength=obdRespExpected; obdFrameComplete=obdResponseMatchesRequest(); obdRespExpected=0; }
+  }
+}
+
+void obdDecodeResponse() {
+  if (obdRespLength<2 || obdResp[0]!=(uint8_t)(obdService+0x40)) return;
+  if (obdService==1 && obdRespLength>=3) {
+    uint8_t pid=obdResp[1];
+    if (obdRespLength>=6 && (pid==0 || pid==0x20 || pid==0x40 || pid==0x60 || pid==0x80 || pid==0xA0 || pid==0xC0)) {
+      for(uint8_t bit=0;bit<32;bit++) if(obdResp[2+bit/8]&(0x80>>(bit%8))) {
+        uint16_t p=(uint16_t)pid+bit+1; if(p<256) obdSupported[p]=true;
+      }
+    }
+    for(uint8_t i=0;i<sizeof(OBD_POLL_PIDS);i++) if(OBD_POLL_PIDS[i]==pid) {
+      for(uint8_t j=0;j<OBD_PID_VALUE_COUNT;j++) if(obdPidValues[j].pid==pid || !obdPidValues[j].pid) {
+        obdPidValues[j].pid=pid; obdPidValues[j].length=min((uint8_t)4,(uint8_t)(obdRespLength-2));
+        memcpy(obdPidValues[j].bytes,obdResp+2,obdPidValues[j].length); obdPidValues[j].valid=true; break;
+      }
+    }
+  } else if ((obdService==3 || obdService==7 || obdService==0x0A) && obdRespLength>=2) {
+    char out[1024]="["; size_t used=1; bool first=true;
+    for(uint8_t i=1;i+1<obdRespLength;i+=2) {
+      uint16_t code=(obdResp[i]<<8)|obdResp[i+1]; if(!code) continue;
+      const char family="PCBU"[(code>>14)&3]; char dtc[6];
+      snprintf(dtc,sizeof(dtc),"%c%01X%01X%01X%01X",family,(code>>12)&3,(code>>8)&15,(code>>4)&15,code&15);
+      int n=snprintf(out+used,sizeof(out)-used,"%s\"%s\"",first?"":",",dtc); if(n>0) used+=n; first=false;
+    }
+    snprintf(out+used,sizeof(out)-used,"]"); snprintf(obdDtcJson,sizeof(obdDtcJson),"%s",out);
+    if(obdService==3)snprintf(obdDtcCurrent,sizeof(obdDtcCurrent),"%s",out);
+    if(obdService==7)snprintf(obdDtcPending,sizeof(obdDtcPending),"%s",out);
+    if(obdService==0x0A)snprintf(obdDtcPermanent,sizeof(obdDtcPermanent),"%s",out);
+  }
+}
+
+int8_t obdNextSupportedPollIndex(uint8_t start) {
+  const uint8_t count=sizeof(OBD_POLL_PIDS);
+  for(uint8_t index=start;index<count;index++) {
+    if(obdSupported[OBD_POLL_PIDS[index]]) return (int8_t)index;
+  }
+  return -1;
+}
+
+void serviceOBD() {
+  if (obdStartRequested) {
+    obdStartRequested=false;
+    if (!canInitialized || !canRxTaskStarted || canTxActive || canTxModeConfigured || canLoggingActive || canLoggingStopping || canLogRotating) { snprintf(obdLastError,sizeof(obdLastError),"Stop CAN capture and other CAN transmission before starting OBD mode"); snprintf(obdState,sizeof(obdState),"ERROR"); return; }
+    if(obdRxQueue)xQueueReset(obdRxQueue);
+    obdEnabled=true; obdAutoLogging=false; obdBitrate=500000; obdPollIndex=0; obdDtcMode=0; obdInitialRead=false; memset(obdSupported,0,sizeof(obdSupported));memset(obdPidValues,0,sizeof(obdPidValues)); strcpy(obdDtcJson,"[]");strcpy(obdDtcCurrent,"[]");strcpy(obdDtcPending,"[]");strcpy(obdDtcPermanent,"[]");
+    if (!reconfigureTWAI(TWAI_MODE_LISTEN_ONLY,obdBitrate)) { obdEnabled=false; snprintf(obdState,sizeof(obdState),"ERROR"); strcpy(obdLastError,"Could not configure 500 kbit/s"); return; }
+    snprintf(obdState,sizeof(obdState),"AUTODETECT 500K"); obdSendRequest(1,0); return;
+  }
+  CanFrameRecord frame; while(obdRxQueue && xQueueReceive(obdRxQueue,&frame,0)==pdTRUE) obdAcceptFrame(frame);
+  if (!obdEnabled) return;
+  if (obdStopRequested) {
+    if (canTxActive || canTxPending || canTxModeConfigured) { canTxActive=false; canTxStopRequested=true; return; }
+    obdEnabled=false; obdStopRequested=false;
+    if (obdAutoLogging) {
+      obdAutoLogging = false;
+      stopCANLogging(false);
+    }
+    uint32_t restoreBitrate=(canLoggingActive||canLoggingStopping)?obdBitrate:CAN_BITRATE;
+    reconfigureTWAI(TWAI_MODE_LISTEN_ONLY,restoreBitrate);
+    snprintf(obdState,sizeof(obdState),"OFF"); return;
+  }
+  if (obdFlowControlNeeded && !canTxActive && !canTxPending && !canTxModeConfigured) {
+    uint8_t fc[8]={0x30,0,0,0,0,0,0,0}; obdFlowControlNeeded=false;
+    obdTransmit(obdResponseId-8,fc,8); return;
+  }
+  if (obdRequestPending && !canTxActive && !canTxPending && !canTxModeConfigured && !canTxStopRequested) {
+    obdRequestPending=false; snprintf(obdState,sizeof(obdState),"WAITING RESPONSE"); obdDeadlineMs=millis()+1200;
+  }
+  if (obdFrameComplete) { obdFrameComplete=false; obdDecodeResponse();
+    if (obdState[0]=='A') { // bitrate probe received
+      snprintf(obdState,sizeof(obdState),"CONNECTED %luK",(unsigned long)(obdBitrate/1000));
+      if (obdPolling && !canLoggingActive && !canLoggingStopping && !canLogRotating && !canLogFileOpen) {
+        if (startCANLogging()) {
+          obdAutoLogging = true;
+        } else {
+          addEvent("WARN", "OBD live PID polling could not auto-start CAN binary logging");
+        }
+      }
+      obdScanGroup=0; obdSendRequest(1,0);
+    } else if (obdService==1 && (obdPid%0x20)==0 && obdRespLength>=6) {
+      uint32_t mask=((uint32_t)obdResp[2]<<24)|((uint32_t)obdResp[3]<<16)|((uint32_t)obdResp[4]<<8)|obdResp[5];
+      if(obdRespLength>=6 && (mask&1)) { obdScanGroup++; if(obdScanGroup<7) { obdSendRequest(1,obdScanGroup*0x20); return; } }
+      obdDtcMode=3; obdSendRequest(3,0); return;
+    } else if(obdService==3) { obdDtcMode=7; obdSendRequest(7,0); return; }
+    else if(obdService==7) { obdDtcMode=0x0A; obdSendRequest(0x0A,0); return; }
+    else if(obdService==0x0A) { int8_t n=obdNextSupportedPollIndex(0);if(n>=0){obdInitialRead=true;obdPollIndex=n;obdSendRequest(1,OBD_POLL_PIDS[obdPollIndex]);return;}snprintf(obdState,sizeof(obdState),"READY"); }
+    else if(obdService==1 && obdInitialRead) { int8_t n=obdNextSupportedPollIndex(obdPollIndex+1); if(n>=0){obdPollIndex=n;obdSendRequest(1,OBD_POLL_PIDS[obdPollIndex]);return;} obdInitialRead=false;snprintf(obdState,sizeof(obdState),"READY");obdNextPollMs=millis()+obdPollIntervalMs; }
+    else if(obdService==1) { snprintf(obdState,sizeof(obdState),"READY"); obdNextPollMs=millis()+obdPollIntervalMs; }
+  }
+  if (strcmp(obdState,"WAITING RESPONSE")==0 && (int32_t)(millis()-obdDeadlineMs)>=0) {
+    if (obdService==1 && obdPid==0 && obdBitrate==500000 && !obdScanGroup) {
+      obdBitrate=250000; if(reconfigureTWAI(TWAI_MODE_LISTEN_ONLY,obdBitrate)) { snprintf(obdState,sizeof(obdState),"AUTODETECT 250K"); obdSendRequest(1,0); return; }
+    }
+    if(obdService==1 && obdPid!=0) {
+      if(obdInitialRead){int8_t n=obdNextSupportedPollIndex(obdPollIndex+1);if(n>=0){obdPollIndex=n;obdSendRequest(1,OBD_POLL_PIDS[obdPollIndex]);return;}obdInitialRead=false;}
+      snprintf(obdState,sizeof(obdState),"READY");obdNextPollMs=millis()+obdPollIntervalMs;return;
+    }
+    if(obdService==3){obdSendRequest(7,0);return;} if(obdService==7){obdSendRequest(0x0A,0);return;}
+    if(obdService==0x0A){obdInitialRead=true;obdPollIndex=0;obdSendRequest(1,OBD_POLL_PIDS[0]);return;}
+    snprintf(obdLastError,sizeof(obdLastError),"No ECU response at %lu kbit/s",(unsigned long)(obdBitrate/1000)); snprintf(obdState,sizeof(obdState),"NO RESPONSE");
+    obdStopRequested=true; return;
+  }
+  if (obdPolling && strcmp(obdState,"READY")==0 && (int32_t)(millis()-obdNextPollMs)>=0) {
+    int8_t n=obdNextSupportedPollIndex(obdPollIndex+1);if(n<0)n=obdNextSupportedPollIndex(0);
+    if(n>=0){obdPollIndex=(uint8_t)n;obdSendRequest(1,OBD_POLL_PIDS[obdPollIndex]);}else obdNextPollMs=millis()+obdPollIntervalMs;
+  }
+}
+
+String makeOBDJson() {
+  String j="{\"state\":\""+String(obdState)+"\",\"enabled\":"+String(obdEnabled?"true":"false")+",\"polling\":"+String(obdPolling?"true":"false")+",\"bitrate\":"+String(obdBitrate)+",\"lastError\":\""+jsonEscape(String(obdLastError))+"\",\"supported\":[";bool sf=true;for(uint16_t p=1;p<256;p++)if(obdSupported[p]){if(!sf)j+=",";sf=false;j+=String(p);}j+="],\"dtcs\":{\"current\":"+String(obdDtcCurrent)+",\"pending\":"+String(obdDtcPending)+",\"permanent\":"+String(obdDtcPermanent)+"},\"pids\":["; bool first=true;
+  for(uint8_t i=0;i<OBD_PID_VALUE_COUNT;i++) if(obdPidValues[i].valid) { if(!first)j+=",";first=false;j+="{\"pid\":"+String(obdPidValues[i].pid)+",\"name\":\""; for(uint8_t n=0;n<sizeof(OBD_POLL_PIDS);n++)if(OBD_POLL_PIDS[n]==obdPidValues[i].pid)j+=obdPidNames[n]; j+="\",\"bytes\":[";for(uint8_t b=0;b<obdPidValues[i].length;b++){if(b)j+=",";j+=String(obdPidValues[i].bytes[b]);}j+="]}"; }
+  j+="]}"; return j;
+}
+void handleOBDStatus(){uint32_t s=micros();sendHttpResponse(200,"application/json",makeOBDJson());recordHttp("GET","/api/obd",s,200);}
+void handleOBDStart(){uint32_t s=micros();obdPolling=server.arg("poll")=="1";uint32_t v=server.arg("interval").toInt();if(v>=500&&v<=60000)obdPollIntervalMs=v;obdStopRequested=false;obdStartRequested=true;sendHttpResponse(202,"application/json","{\"accepted\":true}");recordHttp("POST","/api/obd/start",s,202);}
+void handleOBDStop(){uint32_t s=micros();obdPolling=false;obdStopRequested=true;sendHttpResponse(202,"application/json","{\"accepted\":true}");recordHttp("POST","/api/obd/stop",s,202);}
+void handleOBDCodes(){uint32_t s=micros();bool accepted=true;if(!obdEnabled){obdStartRequested=true;obdPolling=false;}else if(strcmp(obdState,"READY")==0){obdDtcMode=3;obdSendRequest(3,0);}else accepted=false;sendHttpResponse(accepted?202:409,"application/json",accepted?"{\"accepted\":true}":"{\"error\":\"OBD transaction is busy\"}");recordHttp("POST","/api/obd/codes",s,accepted?202:409);}
+
 // CAN binary logger. Only the Arduino loop task accesses the SD file. The
 // high-priority CAN task copies records into a bounded FreeRTOS queue and never
 // waits for SD I/O. A full queue causes an explicitly counted logging drop.
@@ -2843,7 +3626,7 @@ bool openNextCANLogFile() {
   header.formatVersion = CAN_LOG_FORMAT_VERSION;
   header.headerSize = sizeof(CanLogFileHeader);
   header.recordSize = sizeof(CanLogRecord);
-  header.bitrate = CAN_BITRATE;
+  header.bitrate = canCurrentBitrate;
   header.bootId = faultBootId;
   header.startTimestampUs = (uint64_t)esp_timer_get_time();
   size_t written = canLogFile.write((const uint8_t *)&header, sizeof(header));
@@ -3149,6 +3932,7 @@ String makeCANFramesJson() {
     json += ",\"id\":" + String(frame.identifier);
     json += ",\"extended\":" + String(frame.extended ? "true" : "false");
     json += ",\"remote\":" + String(frame.remote ? "true" : "false");
+    json += ",\"direction\":\"" + String(frame.selfReceived ? "SELF" : (frame.transmitted ? "TX" : "RX")) + "\"";
     json += ",\"dlc\":" + String(frame.dataLengthCode);
     json += ",\"data\":[";
     for (uint8_t b = 0; b < frame.dataLengthCode && !frame.remote; b++) {
@@ -3185,8 +3969,9 @@ void printCANFrames(uint8_t requestedCount) {
   }
   for (uint8_t i = 0; i < count; i++) {
     const CanFrameRecord &frame = snapshot[i];
-    Serial.printf("%llu us  ID=0x%0*lX  %s  %s  DLC=%u  DATA=",
+    Serial.printf("%llu us  %s  ID=0x%0*lX  %s  %s  DLC=%u  DATA=",
                   (unsigned long long)frame.timestampUs,
+                  frame.selfReceived ? "SELF" : (frame.transmitted ? "TX" : "RX"),
                   frame.extended ? 8 : 3,
                   (unsigned long)frame.identifier,
                   frame.extended ? "EXT" : "STD",
@@ -3207,7 +3992,7 @@ void printCANFrames(uint8_t requestedCount) {
 }
 
 void updateCANState() {
-  if (!canDriverInstalled) return;
+  if (!canDriverInstalled || canReconfiguring) return;
   if (millis() - canLastStatePollMs < 100) return;
   canLastStatePollMs = millis();
 
@@ -3237,20 +4022,13 @@ void updateCANState() {
   canDriverTxFailedCount = info.tx_failed_count;
   portEXIT_CRITICAL(&canMux);
 
-  uint32_t alerts = 0;
-  if (twai_read_alerts(&alerts, 0) == ESP_OK) {
-    if (alerts & TWAI_ALERT_RX_QUEUE_FULL) {
-      portENTER_CRITICAL(&canMux);
-      canRxQueueFullCount++;
-      portEXIT_CRITICAL(&canMux);
-    }
-  }
+
 
   switch (info.state) {
     case TWAI_STATE_RUNNING:
       canInitialized = true;
       if (canRxTaskStarted) {
-        canStateText = "RUNNING - LISTEN ONLY";
+        canStateText = canTxModeConfigured ? (canTxConfiguredNoAck ? "RUNNING - TX NO-ACK" : "RUNNING - TX NORMAL") : "RUNNING - LISTEN ONLY";
         if (isFaultActive(FAULT_CAN_DRIVER)) {
           clearFault(FAULT_CAN_DRIVER, "TWAI controller returned to running state");
         }
@@ -3267,6 +4045,16 @@ void updateCANState() {
     case TWAI_STATE_BUS_OFF:
       canInitialized = false;
       canStateText = "BUS OFF";
+      if (canTxActive || canTxPending || canTxModeConfigured) {
+        canTxActive = false;
+        canTxPending = false;
+        clearCANTxEchoExpectation();
+        canTxStopRequested = true;
+        canTxFailureLatched = true;
+        canTxLastError = (uint32_t)ESP_FAIL;
+        snprintf(canTxState, sizeof(canTxState), "BUS OFF - TX STOPPED");
+        addEvent("ERROR", "CAN bus-off stopped TX; transmission will not resume automatically after recovery");
+      }
       if (!canBusOffLatched) {
         canBusOffCount++;
         canBusOffLatched = true;
@@ -3846,6 +4634,25 @@ void printWebStatus() {
   Serial.printf("Requests:             %lu\n", (unsigned long)httpRequests);
   Serial.printf("Last route/status:    %s / %u\n", httpLastRoute, httpLastStatusCode);
   Serial.printf("Last/max handler:     %lu / %lu us\n", (unsigned long)httpLastDurationUs, (unsigned long)httpMaxDurationUs);
+  Serial.printf("Root requests/body:   %lu / %lu B; status %u\n",
+                (unsigned long)httpRootRequests, (unsigned long)httpRootLastBodyBytes,
+                (unsigned)httpRootLastStatusCode);
+  Serial.printf("Root header write:    %lu/%lu B in %lu us; max %lu us\n",
+                (unsigned long)httpRootLastHeaderAcceptedBytes,
+                (unsigned long)httpRootLastHeaderRequestedBytes,
+                (unsigned long)httpRootLastHeaderWriteUs,
+                (unsigned long)httpRootMaxHeaderWriteUs);
+  Serial.printf("Root body write:      %lu/%lu B in %lu us; max %lu us; %lu calls\n",
+                (unsigned long)httpRootLastBodyAcceptedBytes,
+                (unsigned long)httpRootLastBodyRequestedBytes,
+                (unsigned long)httpRootLastBodyWriteUs,
+                (unsigned long)httpRootMaxBodyWriteUs,
+                (unsigned long)httpRootLastWriteCalls);
+  Serial.printf("Root build/send:      %lu / %lu us\n",
+                (unsigned long)httpRootLastBuildUs, (unsigned long)httpRootLastSendUs);
+  Serial.printf("Loop last/max:        %lu / %lu us; max gap %lu us\n",
+                (unsigned long)loopLastDurationUs, (unsigned long)loopMaxDurationUs,
+                (unsigned long)loopMaxGapUs);
   Serial.printf("Transfer active:      %s\n", webTransferActive ? "YES" : "NO");
   Serial.printf("Transfer:             %s\n", webTransferName);
   Serial.printf("Transfers/failures:   %lu / %lu\n", (unsigned long)webTransferCount, (unsigned long)webTransferFailures);
@@ -3880,6 +4687,7 @@ void serviceCooperativeTransfer() {
   updateWiFiState();
   serviceWiFiScan();
   updateCANState();
+  serviceCANTx();
   startMDNSIfNeeded();
   serviceFaultLog();
   serviceDiagnosticCapture();
@@ -4622,6 +5430,13 @@ void configureWebServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/can-frames", HTTP_GET, handleCANFrames);
+  server.on("/api/tx", HTTP_GET, handleCANTxStatus);
+  server.on("/api/tx/start", HTTP_POST, handleCANTxStart);
+  server.on("/api/tx/stop", HTTP_POST, handleCANTxStop);
+  server.on("/api/obd", HTTP_GET, handleOBDStatus);
+  server.on("/api/obd/start", HTTP_POST, handleOBDStart);
+  server.on("/api/obd/stop", HTTP_POST, handleOBDStop);
+  server.on("/api/obd/codes", HTTP_POST, handleOBDCodes);
   server.on("/api/logging", HTTP_GET, handleCANLoggingStatus);
   server.on("/api/logging/start", HTTP_POST, handleCANLoggingStart);
   server.on("/api/logging/stop", HTTP_POST, handleCANLoggingStop);
@@ -4684,11 +5499,63 @@ void recordHttp(const char *method, const char *route, uint32_t startUs, uint16_
 
 void handleRoot() {
   uint32_t startUs = micros();
+  const uint16_t statusCode = 200;
   httpRootRequests++;
 
-  String page = htmlPage();
-  sendHttpResponse(200, "text/html", page);
-  recordHttp("GET", "/", startUs, 200);
+  uint32_t buildStartUs = micros();
+  uint32_t bodyBytes = (uint32_t)dashboardHtmlLength();
+  uint32_t buildUs = micros() - buildStartUs;
+
+  uint32_t sendStartUs = micros();
+  server.setContentLength(bodyBytes);
+  server.beginRootResponseTrace();
+  sendHttpResponse(statusCode, "text/html", "");
+  sendDashboardHtml();
+  server.endRootResponseTrace();
+  uint32_t sendUs = micros() - sendStartUs;
+
+  httpRootLastHeaderRequestedBytes = server.rootHeaderRequestedBytes();
+  httpRootLastHeaderAcceptedBytes = server.rootHeaderAcceptedBytes();
+  httpRootLastHeaderWriteUs = server.rootHeaderWriteDurationUs();
+  if (httpRootLastHeaderWriteUs > httpRootMaxHeaderWriteUs)
+    httpRootMaxHeaderWriteUs = httpRootLastHeaderWriteUs;
+  httpRootLastBodyRequestedBytes = server.rootBodyRequestedBytes();
+  httpRootLastBodyAcceptedBytes = server.rootBodyAcceptedBytes();
+  httpRootLastBodyWriteUs = server.rootBodyWriteDurationUs();
+  if (httpRootLastBodyWriteUs > httpRootMaxBodyWriteUs)
+    httpRootMaxBodyWriteUs = httpRootLastBodyWriteUs;
+  httpRootLastWriteCalls = server.rootWriteCallCount();
+
+  httpRootLastBuildUs = buildUs;
+  if (buildUs > httpRootMaxBuildUs) {
+    httpRootMaxBuildUs = buildUs;
+  }
+  httpRootLastSendUs = sendUs;
+  if (sendUs > httpRootMaxSendUs) {
+    httpRootMaxSendUs = sendUs;
+  }
+  httpRootLastBodyBytes = bodyBytes;
+  if (bodyBytes > httpRootMaxBodyBytes) {
+    httpRootMaxBodyBytes = bodyBytes;
+  }
+  httpRootLastStatusCode = statusCode;
+
+  // Record stage timings after sending the response so recorder writes do not
+  // contaminate the measured HTML construction or response-send intervals.
+  const uint32_t rootRouteHash = diagnosticStringHash("/");
+  const uint8_t statusFlag = statusCode <= 255 ? (uint8_t)statusCode : 0;
+  recordDiagnostic(DIAG_ID_ROOT_HTML_BUILD_US, DIAG_TYPE_U32, buildUs, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_RESPONSE_SEND_US, DIAG_TYPE_U32, sendUs, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_BODY_BYTES, DIAG_TYPE_U32, bodyBytes, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_HEADER_WRITE_US, DIAG_TYPE_U32, httpRootLastHeaderWriteUs, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_HEADER_BYTES_REQUESTED, DIAG_TYPE_U32, httpRootLastHeaderRequestedBytes, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_HEADER_BYTES_ACCEPTED, DIAG_TYPE_U32, httpRootLastHeaderAcceptedBytes, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_BODY_WRITE_US, DIAG_TYPE_U32, httpRootLastBodyWriteUs, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_BODY_BYTES_REQUESTED, DIAG_TYPE_U32, httpRootLastBodyRequestedBytes, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_BODY_BYTES_ACCEPTED, DIAG_TYPE_U32, httpRootLastBodyAcceptedBytes, rootRouteHash, statusFlag);
+  recordDiagnostic(DIAG_ID_ROOT_WRITE_CALLS, DIAG_TYPE_U32, httpRootLastWriteCalls, rootRouteHash, statusFlag);
+
+  recordHttp("GET", "/", startUs, statusCode);
 }
 
 void handleStatus() {
@@ -5332,6 +6199,22 @@ String makeStatusJson(StatusJsonTimings *timings) {
   json += "\"httpMaxDurationUs\":" + String(httpMaxDurationUs) + ",";
   json += "\"httpMaxRoute\":\"" + String(httpMaxRoute) + "\",";
   json += "\"httpMaxStatusCode\":" + String(httpMaxStatusCode) + ",";
+  json += "\"httpRootLastBuildUs\":" + String(httpRootLastBuildUs) + ",";
+  json += "\"httpRootMaxBuildUsSinceBoot\":" + String(httpRootMaxBuildUs) + ",";
+  json += "\"httpRootLastSendUs\":" + String(httpRootLastSendUs) + ",";
+  json += "\"httpRootMaxSendUsSinceBoot\":" + String(httpRootMaxSendUs) + ",";
+  json += "\"httpRootLastBodyBytes\":" + String(httpRootLastBodyBytes) + ",";
+  json += "\"httpRootMaxBodyBytesSinceBoot\":" + String(httpRootMaxBodyBytes) + ",";
+  json += "\"httpRootLastStatusCode\":" + String(httpRootLastStatusCode) + ",";
+  json += "\"httpRootLastHeaderRequestedBytes\":" + String(httpRootLastHeaderRequestedBytes) + ",";
+  json += "\"httpRootLastHeaderAcceptedBytes\":" + String(httpRootLastHeaderAcceptedBytes) + ",";
+  json += "\"httpRootLastHeaderWriteUs\":" + String(httpRootLastHeaderWriteUs) + ",";
+  json += "\"httpRootMaxHeaderWriteUsSinceBoot\":" + String(httpRootMaxHeaderWriteUs) + ",";
+  json += "\"httpRootLastBodyRequestedBytes\":" + String(httpRootLastBodyRequestedBytes) + ",";
+  json += "\"httpRootLastBodyAcceptedBytes\":" + String(httpRootLastBodyAcceptedBytes) + ",";
+  json += "\"httpRootLastBodyWriteUs\":" + String(httpRootLastBodyWriteUs) + ",";
+  json += "\"httpRootMaxBodyWriteUsSinceBoot\":" + String(httpRootMaxBodyWriteUs) + ",";
+  json += "\"httpRootLastWriteCalls\":" + String(httpRootLastWriteCalls) + ",";
   json += "\"httpErrorHistoryCount\":" + String(httpErrorCount) + ",";
 
   json += "\"loopCount\":" + String(loopCount) + ",";
@@ -5353,8 +6236,15 @@ String makeStatusJson(StatusJsonTimings *timings) {
   if (timings) timings->httpLoopFaultUs = micros() - phaseStartUs;
   phaseStartUs = micros();
   json += "\"canInitialized\":" + String(canInitialized ? "true" : "false") + ",";
+  json += "\"canTxActive\":" + String(canTxActive ? "true" : "false") + ",";
+  json += "\"canTxMode\":\"" + String(canTxModeConfigured ? (canTxConfiguredNoAck ? "NO_ACK_TEST" : "NORMAL") : "LISTEN_ONLY") + "\",";
+  json += "\"canTxSelfReception\":" + String(canTxSelfReception ? "true" : "false") + ",";
+  json += "\"canTxNoAck\":" + String(canTxNoAck ? "true" : "false") + ",";
+  json += "\"canTxSubmitted\":" + String(canTxSubmitted) + ",";
+  json += "\"canTxSucceeded\":" + String(canTxSucceeded) + ",";
+  json += "\"canTxFailed\":" + String(canTxFailed) + ",";
   json += "\"canState\":\"" + jsonEscape(canStateText) + "\",";
-  json += "\"canBitrate\":" + String(CAN_BITRATE) + ",";
+  json += "\"canBitrate\":" + String(canCurrentBitrate) + ",";
   json += "\"canRxPin\":" + String(CAN_RX_PIN) + ",";
   json += "\"canTxPin\":" + String(CAN_TX_PIN) + ",";
   json += "\"canInitAttempts\":" + String(canInitAttempts) + ",";
@@ -5365,6 +6255,8 @@ String makeStatusJson(StatusJsonTimings *timings) {
   json += "\"canRxTaskStarted\":" + String(canRxTaskStarted ? "true" : "false") + ",";
   json += "\"canRxTaskRunning\":" + String(canRxTaskRunningSnapshot ? "true" : "false") + ",";
   json += "\"canFramesReceived\":" + String(canFramesReceivedSnapshot) + ",";
+  json += "\"canFramesTransmitted\":" + String(canFramesTransmitted) + ",";
+  json += "\"canSelfReceivedCount\":" + String(canSelfReceivedCount) + ",";
   json += "\"canStandardFrames\":" + String(canStandardFramesSnapshot) + ",";
   json += "\"canExtendedFrames\":" + String(canExtendedFramesSnapshot) + ",";
   json += "\"canRemoteFrames\":" + String(canRemoteFramesSnapshot) + ",";
@@ -5462,11 +6354,7 @@ String makeLoopEventsJson() {
 // Browser dashboard
 // -----------------------------------------------------------------------------
 
-String htmlPage() {
-  String page;
-  page.reserve(42000);
-
-  page += R"rawliteral(
+static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -5511,6 +6399,8 @@ td,th{text-align:left;padding:7px;border-bottom:1px solid #edf0f4;vertical-align
 th{color:#667085}
 #message{min-height:1.2em;color:#344054}
 .small{font-size:.83rem}
+.tx-field-err{border:2px solid #d92d20!important;background:#fef3f2!important;color:#b42318}
+.tx-status-err{color:#b42318!important;font-weight:600}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;border-radius:6px}
 </style>
 </head>
@@ -5521,6 +6411,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
 <nav class="page-nav" aria-label="Main navigation">
   <button type="button" data-page="overview" onclick="showPage('overview')">Overview</button>
   <button type="button" data-page="can" onclick="showPage('can')">CAN Monitor</button>
+  <button type="button" data-page="tx" onclick="showPage('tx')">CAN Transmit</button>
+  <button type="button" data-page="obd" onclick="showPage('obd')">OBD-II</button>
   <button type="button" data-page="logging" onclick="showPage('logging')">CAN Logging</button>
   <button type="button" data-page="diagnostics" onclick="showPage('diagnostics')">Hardware Diagnostics</button>
   <button type="button" data-page="system" onclick="showPage('system')">System</button>
@@ -5640,6 +6532,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
     <div class="row"><span>Last route / status</span><span class="value" id="httpLastRoute">--</span></div>
     <div class="row"><span>Last handler time / route</span><span class="value" id="httpTiming">--</span></div>
     <div class="row"><span>Maximum handler time / route</span><span class="value" id="httpMaxTiming">--</span></div>
+    <div class="row"><span>Root build last / max (since boot, not reset)</span><span class="value" id="httpRootBuildTiming">--</span></div>
+    <div class="row"><span>Root send last / max (since boot, not reset)</span><span class="value" id="httpRootSendTiming">--</span></div>
+    <div class="row"><span>Root body last / max / status</span><span class="value" id="httpRootBodyStatus">--</span></div>
+    <div class="row"><span>Root header socket write: accepted / requested; last / max time</span><span class="value" id="httpRootHeaderWrite">--</span></div>
+    <div class="row"><span>Root body socket write: accepted / requested; last / max time</span><span class="value" id="httpRootBodyWrite">--</span></div>
     <div id="httpErrors" class="small muted">No HTTP error history loaded.</div>
   </section>
 
@@ -5657,7 +6554,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
     <h2>CAN controller</h2>
     <div class="row"><span>Controller</span><span class="value" id="canState">--</span></div>
     <div class="row"><span>Receive task</span><span class="value" id="canRxTask">--</span></div>
-    <div class="row"><span>Mode / bitrate</span><span class="value">Listen-only / 250 kbit/s</span></div>
+    <div class="row"><span>Mode / bitrate</span><span class="value" id="canModeBitrate">Listen-only / 250 kbit/s</span></div>
     <div class="row"><span>RX / TX pins</span><span class="value">GPIO26 / GPIO27</span></div>
     <div class="row"><span>Init attempts / failures</span><span class="value" id="canInit">--</span></div>
     <div class="row"><span>Bus-off / recoveries</span><span class="value" id="canRecovery">--</span></div>
@@ -5704,6 +6601,45 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
   <a href="/download-verbose">Download diagnostic CSV</a>
   <p class="small muted">RAM-only circular recording. Enabled state is retained across reboot. Oldest records are overwritten when the buffer fills. Stop CAN capture before downloading diagnostics; CAN frames remain in the separate binary capture.</p>
   <div id="verboseMessage" class="small muted"></div>
+</section>
+
+<section class="card">
+  <h2>CAN Transmit</h2>
+  <p class="small muted">V18 supports one active transmitter. Add Frame creates another independent configuration panel; only one panel can transmit at a time in this revision.</p>
+  <div id="txFrameList">
+    <div class="tx-frame" data-frame="1" style="border:1px solid #8886;border-radius:10px;padding:12px;margin:8px 0">
+      <h3>Frame 1</h3>
+      <div class="row"><label>Frame ID</label><input class="tx-id" value="0x123" style="max-width:150px"><select class="tx-id-format"><option value="hex">Hex</option><option value="dec">Decimal</option></select></div>
+      <div class="row"><label>Identifier format</label><select class="tx-extended"><option value="0">Standard (11-bit)</option><option value="1">Extended (29-bit)</option></select></div>
+      <div class="row"><label>DLC</label><select class="tx-dlc"><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8" selected>8</option></select></div>
+      <div class="row"><label>Byte entry format</label><select class="tx-byte-format"><option value="hex">Hex</option><option value="dec">Decimal</option></select></div>
+      <div class="tx-bytes" style="display:grid;grid-template-columns:repeat(4,minmax(55px,1fr));gap:8px;margin:8px 0"><label>Byte 0<input class="tx-byte" data-byte="0" value="00" inputmode="text"></label><label>Byte 1<input class="tx-byte" data-byte="1" value="00" inputmode="text"></label><label>Byte 2<input class="tx-byte" data-byte="2" value="00" inputmode="text"></label><label>Byte 3<input class="tx-byte" data-byte="3" value="00" inputmode="text"></label><label>Byte 4<input class="tx-byte" data-byte="4" value="00" inputmode="text"></label><label>Byte 5<input class="tx-byte" data-byte="5" value="00" inputmode="text"></label><label>Byte 6<input class="tx-byte" data-byte="6" value="00" inputmode="text"></label><label>Byte 7<input class="tx-byte" data-byte="7" value="00" inputmode="text"></label></div>
+      <div class="row"><label>Transmit rate (Hz)</label><input class="tx-rate" type="number" min="1" max="1000" value="10" style="max-width:120px"></div>
+      <div class="row"><label>Transmission mode</label><select class="tx-mode"><option value="once">One-shot</option><option value="cyclic">Cyclic</option></select></div>
+      <label><input class="tx-self" type="checkbox"> Self-reception (receive own transmitted frame)</label>
+      <label><input class="tx-noack" type="checkbox"> No-ACK bench-test mode (does not require external ACK)</label>
+      <div class="row"><button onclick="startTxFrame(this)">Send Once / Start Cyclic</button><button class="secondary" onclick="stopTx()">Stop</button></div>
+      <div class="small muted tx-frame-status">Stopped</div>
+    </div>
+  </div>
+  <button class="secondary" onclick="addTxFrame()">+ Add Frame</button>
+  <button class="danger" onclick="stopTx()">STOP ALL TRANSMISSIONS</button>
+  <div id="txStatus" class="small muted">TX status loading...</div>
+  <p class="small muted">Normal mode requires another active CAN node to ACK. No-ACK mode is intended for bench testing and changes controller operating mode. Self-reception is separate and does not provide a CAN ACK; it also depends on the transceiver providing a TX-to-RX loopback path. Transmission is disabled after reboot.</p>
+</section>
+
+<section class="card">
+  <h2>OBD-II diagnostics</h2>
+  <div class="row"><span>Session</span><span class="value" id="obdState">OFF</span></div>
+  <div class="row"><span>Detected CAN bitrate</span><span class="value" id="obdBitrate">--</span></div>
+  <label><input type="checkbox" id="obdPoll"> Poll supported live PIDs</label>
+  <label>Polling interval (ms) <input id="obdInterval" type="number" min="500" max="60000" step="500" value="1000"></label>
+  <div><button onclick="startOBD()">Connect / Read</button><button class="secondary" onclick="readOBDCodes()">Read fault codes</button><button class="danger" onclick="stopOBD()">Stop OBD mode</button><button class="secondary" onclick="refreshOBD()">Refresh</button></div>
+  <div id="obdMessage" class="small muted"></div>
+  <h3>Standard live PIDs</h3><div id="obdPids" class="small muted">Not connected</div>
+  <div class="small muted">Supported PID numbers: <span id="obdSupported">--</span></div>
+  <h3>Fault codes</h3><div id="obdCodes" class="small muted">Current, pending, and permanent codes will appear here.</div>
+  <p class="small muted">OBD mode probes 500 then 250 kbit/s using standard 11-bit CAN. Initial PID and current/pending/permanent code reads run once; polling is optional. When "Poll supported live PIDs" is checked, binary CAN logging to a .BIN file starts automatically once the OBD bitrate is detected and stops when OBD mode stops. Starting OBD mode is blocked while another CAN transmitter or active capture is running.</p>
 </section>
 
 <section class="card">
@@ -5765,7 +6701,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
   <div id="events" class="small muted">Loading...</div>
 </section>
 
-<p class="small muted">Dashboard status refresh interval: 5 seconds. Loop timing event threshold defaults to 100 ms and is configurable over Serial. Verbose diagnostic recording uses a bounded RAM circular buffer and can be enabled independently of browser navigation. CAN/TWAI remains at 250 kbit/s in listen-only mode; CAN frames are received in a dedicated task and written to versioned binary captures under /diag using a bounded queue.</p>
+<p class="small muted">Dashboard status refresh interval: 5 seconds. Loop timing event threshold defaults to 100 ms and is configurable over Serial. Verbose diagnostic recording uses a bounded RAM circular buffer and can be enabled independently of browser navigation. CAN/TWAI defaults to 250 kbit/s listen-only mode; V18 can temporarily switch to normal or no-ACK transmit mode. CAN frames are received in a dedicated task and written to versioned binary captures under /diag using a bounded queue.</p>
 </main>
 
 <script>
@@ -5774,6 +6710,8 @@ let activePageId='overview';
 const dashboardPages=[
   {id:'overview',title:'Overview',description:'Device condition and key operating indicators.'},
   {id:'can',title:'CAN Monitor',description:'Live CAN reception and recent frame history.'},
+  {id:'tx',title:'CAN Transmit',description:'Configure and control CAN frame transmission.'},
+  {id:'obd',title:'OBD-II',description:'Read standard emissions PIDs and retrieve diagnostic trouble codes.'},
   {id:'logging',title:'CAN Logging',description:'Start, stop, and inspect binary CAN captures.'},
   {id:'diagnostics',title:'Hardware Diagnostics',description:'Run explicit hardware checks and review subsystem results.'},
   {id:'system',title:'System',description:'Network, memory, timing, fault, and firmware diagnostics.'},
@@ -5782,7 +6720,7 @@ const dashboardPages=[
 ];
 const dashboardCardPages={
   'System health':'overview','Device identity':'overview','Memory':'overview','Fault diagnostics':'overview',
-  'Recent CAN frames':'can','CAN controller':'can','CAN capture':'logging',
+  'Recent CAN frames':'can','CAN controller':'can','CAN capture':'logging','CAN Transmit':'tx','OBD-II diagnostics':'obd',
   'Hardware diagnostics':'diagnostics','microSD':'diagnostics','SD operation diagnostics':'diagnostics','SD verification':'diagnostics',
   'Wi-Fi access point':'system','Infrastructure Wi-Fi':'system','HTTP diagnostics':'system','Main-loop diagnostics':'system',
   'Verbose diagnostic recording':'system','System control':'system','Boot memory checkpoints':'system','Recent diagnostic events':'system',
@@ -5827,6 +6765,8 @@ function refreshActivePage(){
   switch(activePageId){
     case 'overview': refreshFaults(); break;
     case 'can': refreshCanFrames(); break;
+    case 'tx': refreshTxStatus(); break;
+    case 'obd': refreshOBD(); break;
     case 'diagnostics': refreshDiagnostics(); break;
     case 'system': refreshFaults();refreshEvents();refreshHttpErrors();refreshLoopEvents();refreshVerbose();refreshDiagnosticCapture();break;
     case 'files': refreshFiles();break;
@@ -5970,6 +6910,129 @@ async function stopCapture(){
   catch(e){setText('message','Stop capture failed: '+e.message);}
 }
 
+let txFrameCounter=1;
+function addTxFrame(){
+  const first=document.querySelector('.tx-frame');
+  const clone=first.cloneNode(true);
+  txFrameCounter++;
+  clone.dataset.frame=String(txFrameCounter);
+  clone.querySelector('h3').textContent='Frame '+txFrameCounter;
+  clone.querySelector('.tx-id').value='0x123';
+  clone.querySelectorAll('.tx-field-err').forEach(el=>el.classList.remove('tx-field-err'));
+  clone.querySelectorAll('.tx-byte').forEach(input=>input.value='00');
+  const cloneStatus=clone.querySelector('.tx-frame-status');
+  cloneStatus.classList.remove('tx-status-err');
+  cloneStatus.textContent='Configuration only; select this panel to transmit';
+  document.getElementById('txFrameList').appendChild(clone);
+}
+function parseTxNumber(text,format){
+  const value=String(text).trim();
+  if(!value)return NaN;
+  if(format==='hex'){
+    const digits=value.replace(/^0x/i,'');
+    if(!/^[0-9a-f]+$/i.test(digits))return NaN;
+    return Number.parseInt(digits,16);
+  }
+  if(!/^\d+$/.test(value))return NaN;
+  return Number.parseInt(value,10);
+}
+async function startTxFrame(button){
+  const panel=button.closest('.tx-frame');
+  const statusEl=panel.querySelector('.tx-frame-status');
+  panel.querySelectorAll('.tx-field-err').forEach(el=>el.classList.remove('tx-field-err'));
+  statusEl.classList.remove('tx-status-err');
+  const idInput=panel.querySelector('.tx-id');
+  const idFormat=panel.querySelector('.tx-id-format').value;
+  const extended=panel.querySelector('.tx-extended').value==='1';
+  const dlcInput=panel.querySelector('.tx-dlc');
+  const rateInput=panel.querySelector('.tx-rate');
+  const format=panel.querySelector('.tx-byte-format').value;
+  const id=parseTxNumber(idInput.value,idFormat);
+  const maxId=extended?0x1FFFFFFF:0x7FF;
+  const dlc=Number(dlcInput.value);
+  const rate=Number(rateInput.value);
+  const errs=[];
+  if(!Number.isInteger(id)){
+    idInput.classList.add('tx-field-err');
+    errs.push(idFormat==='hex'?'Frame ID must be of the form: 0x123 (hex 0x0-0x'+(extended?'1FFFFFFF':'7FF')+')':'Frame ID must be a decimal integer (0-'+(extended?'536870911':'2047')+')');
+  }else if(id<0||id>maxId){
+    idInput.classList.add('tx-field-err');
+    errs.push('Frame ID out of range for '+(extended?'Extended 29-bit (0x0-0x1FFFFFFF)':'Standard 11-bit (0x0-0x7FF / 0-2047)'));
+  }
+  if(!Number.isInteger(dlc)||dlc<0||dlc>8){
+    dlcInput.classList.add('tx-field-err');
+    errs.push('DLC must be an integer from 0 to 8');
+  }
+  if(!Number.isInteger(rate)||rate<1||rate>1000){
+    rateInput.classList.add('tx-field-err');
+    errs.push('Transmit rate must be a whole number from 1 to 1000 Hz');
+  }
+  const params=new URLSearchParams({id:String(id),extended:extended?'1':'0',dlc:String(dlc),rate:String(rate),cyclic:panel.querySelector('.tx-mode').value==='cyclic'?'1':'0',self:panel.querySelector('.tx-self').checked?'1':'0',noAck:panel.querySelector('.tx-noack').checked?'1':'0'});
+  for(let i=0;i<8;i++){
+    const byteInput=panel.querySelector('.tx-byte[data-byte="'+i+'"]');
+    const value=parseTxNumber(byteInput.value,format);
+    if(!Number.isInteger(value)||value<0||value>255){
+      byteInput.classList.add('tx-field-err');
+      errs.push(format==='hex'?'Byte '+i+' must be hex of the form 0x00 or 00 (0x00-0xFF)':'Byte '+i+' must be a decimal integer (0-255)');
+    }else{
+      params.set('b'+i,String(value));
+    }
+  }
+  if(errs.length){
+    statusEl.classList.add('tx-status-err');
+    statusEl.textContent=errs.join(' | ');
+    return;
+  }
+  statusEl.textContent='Submitting configuration...';
+  try{
+    const response=await fetch('/api/tx/start',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||'HTTP '+response.status);
+    statusEl.textContent='Accepted; controller mode transition pending';
+    await refreshTxStatus();
+  }catch(e){statusEl.classList.add('tx-status-err');statusEl.textContent='TX start rejected: '+e.message;}
+}
+async function stopTx(){
+  document.querySelectorAll('.tx-frame .tx-field-err').forEach(el=>el.classList.remove('tx-field-err'));
+  document.querySelectorAll('.tx-frame-status').forEach(el=>el.classList.remove('tx-status-err'));
+  try{const response=await fetch('/api/tx/stop',{method:'POST'});if(!response.ok)throw new Error('HTTP '+response.status);await refreshTxStatus();}
+  catch(e){setText('txStatus','Stop request failed: '+e.message);}
+}
+async function refreshTxStatus(){
+  try{
+    const s=await fetchJson('/api/tx');
+    setText('txStatus','State: '+s.state+' | TWAI mode: '+s.mode+' | Submitted / successful / failed: '+s.submitted+' / '+s.succeeded+' / '+s.failed+' | Queue busy: '+s.busy+' | Last error: '+s.lastError);
+    document.querySelectorAll('.tx-frame-status').forEach(el=>{if(s.active){el.classList.remove('tx-status-err');el.textContent='TX active: '+s.state;}else if(s.state==='STOPPED'&&!el.classList.contains('tx-status-err'))el.textContent='Stopped';});
+  }catch(e){setText('txStatus','TX status unavailable: '+e.message);}
+}
+
+async function refreshOBD(){
+  try{
+    const s=await fetchJson('/api/obd');
+    setText('obdState',s.state+(s.lastError?' — '+s.lastError:''));
+    setText('obdBitrate',s.bitrate?s.bitrate/1000+' kbit/s':'Not detected');
+    const pids=document.getElementById('obdPids');
+    if(!s.pids.length)pids.textContent='No supported PID values received yet.';
+    else pids.textContent=s.pids.map(p=>{
+      const a=p.bytes, raw=a.length>1?a[0]*256+a[1]:a[0];let v=a.map(x=>Number(x).toString(16).toUpperCase().padStart(2,'0')).join(' '),unit='';
+      switch(p.pid){case 4:v=(a[0]*100/255).toFixed(1);unit='%';break;case 5:case 15:case 70:case 92:v=(a[0]-40).toFixed(0);unit=' °C';break;case 6:case 7:case 8:case 9:v=((a[0]-128)*100/128).toFixed(1);unit='%';break;case 10:v=String(a[0]*3);unit=' kPa';break;case 11:case 51:v=String(a[0]);unit=' kPa';break;case 12:v=(raw/4).toFixed(0);unit=' rpm';break;case 13:v=String(a[0]);unit=' km/h';break;case 14:v=(a[0]/2-64).toFixed(1);unit=' °';break;case 16:v=(raw/100).toFixed(2);unit=' g/s';break;case 17:case 47:case 73:case 76:v=(a[0]*100/255).toFixed(1);unit='%';break;case 31:v=String(raw);unit=' s';break;case 33:v=String(raw);unit=' km';break;case 66:v=(raw/1000).toFixed(3);unit=' V';break;case 1:case 3:v+=' (hex)';break;default:v+=' (hex)';}
+      return p.name+': '+v+unit;
+    }).join('\n');pids.style.whiteSpace='pre-wrap';
+    const c=s.dtcs, lines=[];[['Current',c.current],['Pending',c.pending],['Permanent',c.permanent]].forEach(([n,a])=>lines.push(n+': '+(a.length?a.join(', '):'None reported')));
+    setText('obdCodes',lines.join('\n'));document.getElementById('obdCodes').style.whiteSpace='pre-wrap';
+    setText('obdSupported',s.supported.map(x=>'0x'+Number(x).toString(16).toUpperCase().padStart(2,'0')).join(', ')||'None reported');
+    document.getElementById('obdPoll').checked=s.polling;
+  }catch(e){setText('obdState','Unavailable: '+e.message);}
+}
+async function startOBD(){
+  const interval=Number(document.getElementById('obdInterval').value);
+  if(!Number.isInteger(interval)||interval<500||interval>60000){setText('obdMessage','Polling interval must be 500–60000 ms.');return;}
+  const pollChecked=document.getElementById('obdPoll').checked;
+  try{const b=new URLSearchParams({poll:pollChecked?'1':'0',interval:String(interval)});const r=await fetch('/api/obd/start',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b});if(!r.ok)throw new Error('HTTP '+r.status);setText('obdMessage',pollChecked?'OBD session requested; probing 500 then 250 kbit/s (auto-logging to .BIN once connected).':'OBD session requested; probing 500 then 250 kbit/s.');await refreshOBD();await refreshLogging();}catch(e){setText('obdMessage','Could not start OBD: '+e.message);}
+}
+async function readOBDCodes(){try{const r=await fetch('/api/obd/codes',{method:'POST'});if(!r.ok)throw new Error('HTTP '+r.status);setText('obdMessage','Reading current, pending, and permanent fault codes.');}catch(e){setText('obdMessage','Code read failed: '+e.message);}}
+async function stopOBD(){try{const r=await fetch('/api/obd/stop',{method:'POST'});if(!r.ok)throw new Error('HTTP '+r.status);setText('obdMessage','OBD mode stopping; any auto-started .BIN log will finalize and CAN will return to 250 kbit/s listen-only.');await refreshLogging();}catch(e){setText('obdMessage','Stop failed: '+e.message);}}
+
 async function refreshCanFrames(){
   const host=document.getElementById('canFrames');
   try{
@@ -5978,7 +7041,7 @@ async function refreshCanFrames(){
     const lines=result.frames.slice().reverse().map(f=>{
       const id='0x'+Number(f.id).toString(16).toUpperCase().padStart(f.extended?8:3,'0');
       const data=f.remote?'RTR':f.data.map(b=>Number(b).toString(16).toUpperCase().padStart(2,'0')).join(' ');
-      return f.timestampUs+' us  '+id+'  '+(f.extended?'EXT':'STD')+'  DLC '+f.dlc+'  '+data;
+      return f.timestampUs+' us  '+(f.direction||'RX')+'  '+id+'  '+(f.extended?'EXT':'STD')+'  DLC '+f.dlc+'  '+data;
     });
     host.textContent=lines.join('\n');
     host.style.whiteSpace='pre-wrap';
@@ -6138,6 +7201,11 @@ async function refreshStatus(){
     setText('httpLastRoute',s.httpLastRoute+' / '+s.httpLastStatusCode);
     setText('httpTiming',s.httpLastDurationUs+' us - '+s.httpLastRoute+' / '+s.httpLastStatusCode);
     setText('httpMaxTiming',s.httpMaxDurationUs+' us - '+s.httpMaxRoute+' / '+s.httpMaxStatusCode);
+    setText('httpRootBuildTiming',s.httpRootLastBuildUs+' / '+s.httpRootMaxBuildUsSinceBoot+' us');
+    setText('httpRootSendTiming',s.httpRootLastSendUs+' / '+s.httpRootMaxSendUsSinceBoot+' us');
+    setText('httpRootBodyStatus',s.httpRootLastBodyBytes+' / '+s.httpRootMaxBodyBytesSinceBoot+' B / '+s.httpRootLastStatusCode);
+    setText('httpRootHeaderWrite',s.httpRootLastHeaderAcceptedBytes+' / '+s.httpRootLastHeaderRequestedBytes+' B; '+s.httpRootLastHeaderWriteUs+' / '+s.httpRootMaxHeaderWriteUsSinceBoot+' us');
+    setText('httpRootBodyWrite',s.httpRootLastBodyAcceptedBytes+' / '+s.httpRootLastBodyRequestedBytes+' B; '+s.httpRootLastBodyWriteUs+' / '+s.httpRootMaxBodyWriteUsSinceBoot+' us; '+s.httpRootLastWriteCalls+' writes');
     setText('loopTimingEvents',s.loopTimingEventCount);
     setText('loopCount',s.loopCount);
     setText('loopDuration',s.loopLastDurationUs+' / '+s.loopMaxDurationUs+' us');
@@ -6146,6 +7214,7 @@ async function refreshStatus(){
     setText('faultActiveCount',s.faultActiveCount);
     setText('ledState',s.ledState);
     setText('canState',s.canState);
+    setText('canModeBitrate',(s.canTxMode==='LISTEN_ONLY'?'Listen-only':s.canTxMode)+' / '+(s.canBitrate/1000)+' kbit/s');
     setText('canInit',s.canInitAttempts+' / '+s.canInitFailures);
     setText('canRecovery',s.canBusOffCount+' / '+s.canRecoveryCount);
     setText('canRxTask',s.canRxTaskRunning?'RUNNING':(s.canRxTaskStarted?'STARTING':'NOT RUNNING'));
@@ -6239,8 +7308,42 @@ setInterval(refreshActivePage,5000);
 </html>
 )rawliteral";
 
-  page.replace("__FIRMWARE_VERSION__", FIRMWARE_VERSION);
-  return page;
+static const char DASHBOARD_VERSION_TOKEN[] PROGMEM = "__FIRMWARE_VERSION__";
+
+bool dashboardVersionTokenAt(size_t offset) {
+  const size_t tokenLength = sizeof(DASHBOARD_VERSION_TOKEN) - 1;
+  for (size_t i = 0; i < tokenLength; ++i) {
+    if (pgm_read_byte(DASHBOARD_HTML + offset + i) != pgm_read_byte(DASHBOARD_VERSION_TOKEN + i)) return false;
+  }
+  return true;
+}
+
+size_t dashboardHtmlLength() {
+  const size_t templateLength = sizeof(DASHBOARD_HTML) - 1;
+  const size_t tokenLength = sizeof(DASHBOARD_VERSION_TOKEN) - 1;
+  const size_t versionLength = strlen(FIRMWARE_VERSION);
+  size_t tokens = 0;
+  for (size_t i = 0; i + tokenLength <= templateLength; ++i) {
+    if (dashboardVersionTokenAt(i)) { ++tokens; i += tokenLength - 1; }
+  }
+  return templateLength - (tokens * tokenLength) + (tokens * versionLength);
+}
+
+void sendDashboardHtml() {
+  const size_t templateLength = sizeof(DASHBOARD_HTML) - 1;
+  const size_t tokenLength = sizeof(DASHBOARD_VERSION_TOKEN) - 1;
+  size_t position = 0;
+  while (position < templateLength) {
+    size_t match = position;
+    while (match + tokenLength <= templateLength && !dashboardVersionTokenAt(match)) ++match;
+    if (match + tokenLength > templateLength) {
+      server.sendContent_P(DASHBOARD_HTML + position, templateLength - position);
+      break;
+    }
+    if (match > position) server.sendContent_P(DASHBOARD_HTML + position, match - position);
+    server.sendContent(String(FIRMWARE_VERSION));
+    position = match + tokenLength;
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -6644,6 +7747,9 @@ void printStatus() {
   Serial.print(F("Last status:          ")); Serial.println(httpLastStatusCode);
   Serial.print(F("Last handler:         ")); Serial.print(httpLastDurationUs); Serial.print(F(" us - ")); Serial.print(httpLastRoute); Serial.print(F(" / ")); Serial.println(httpLastStatusCode);
   Serial.print(F("Max handler:          ")); Serial.print(httpMaxDurationUs); Serial.print(F(" us - ")); Serial.print(httpMaxRoute); Serial.print(F(" / ")); Serial.println(httpMaxStatusCode);
+  Serial.print(F("Root header write:    ")); Serial.print(httpRootLastHeaderAcceptedBytes); Serial.print('/'); Serial.print(httpRootLastHeaderRequestedBytes); Serial.print(F(" bytes in ")); Serial.print(httpRootLastHeaderWriteUs); Serial.print(F(" us; max ")); Serial.println(httpRootMaxHeaderWriteUs);
+  Serial.print(F("Root body write:      ")); Serial.print(httpRootLastBodyAcceptedBytes); Serial.print('/'); Serial.print(httpRootLastBodyRequestedBytes); Serial.print(F(" bytes in ")); Serial.print(httpRootLastBodyWriteUs); Serial.print(F(" us; max ")); Serial.println(httpRootMaxBodyWriteUs);
+  Serial.print(F("Root write calls:     ")); Serial.println(httpRootLastWriteCalls);
   Serial.print(F("HTTP error history:   ")); Serial.print(httpErrorCount); Serial.print(F(" retained; ")); Serial.println(httpErrorResponses);
   Serial.print(F("HTTP server state:    ")); Serial.println(webServerStarted ? F("RUNNING") : F("STOPPED"));
   Serial.print(F("Transfer active/time: ")); Serial.print(webTransferActive ? F("YES") : F("NO")); Serial.print(F(" / ")); Serial.print(webTransferLastDurationMs); Serial.println(F(" ms"));
@@ -6688,7 +7794,7 @@ void printStatus() {
   Serial.println(F("CAN / TWAI"));
   Serial.println(F("----------"));
   Serial.print(F("State:                ")); Serial.println(canStateText);
-  Serial.print(F("Mode / bitrate:       LISTEN-ONLY / ")); Serial.println(CAN_BITRATE);
+  Serial.print(F("Mode / bitrate:       LISTEN-ONLY / ")); Serial.println(canCurrentBitrate);
   Serial.print(F("RX / TX pins:         ")); Serial.print(CAN_RX_PIN); Serial.print(F(" / ")); Serial.println(CAN_TX_PIN);
   Serial.print(F("Init attempts/fails:  ")); Serial.print(canInitAttempts); Serial.print(F(" / ")); Serial.println(canInitFailures);
   bool rxTaskRunningSnapshot;
