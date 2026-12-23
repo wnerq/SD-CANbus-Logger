@@ -5,17 +5,31 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$platformIo = Get-Command pio -ErrorAction SilentlyContinue
-if (-not $platformIo) {
-    $platformIo = Get-Command platformio -ErrorAction SilentlyContinue
+$pioExe = $null
+foreach ($name in @('pio', 'platformio')) {
+    $cmd = Get-Command $name -ErrorAction SilentlyContinue
+    if ($cmd) { $pioExe = $cmd.Source; break }
 }
-if (-not $platformIo) {
-    throw 'PlatformIO CLI (pio) is not installed or is not on PATH. Install PlatformIO Core, then rerun this script.'
+if (-not $pioExe) {
+    $candidates = @(
+        (Join-Path $repoRoot '.venv\Scripts\pio.exe'),
+        (Join-Path $env:USERPROFILE '.platformio\penv\Scripts\pio.exe'),
+        (Join-Path $env:USERPROFILE '.platformio\penv\Scripts\platformio.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            $pioExe = $candidate
+            break
+        }
+    }
+}
+if (-not $pioExe) {
+    throw 'PlatformIO CLI (pio) is not installed or is not on PATH. Install PlatformIO Core or add ~/.platformio/penv/Scripts to PATH, then rerun this script.'
 }
 
 Push-Location $repoRoot
 try {
-    & $platformIo.Source run -e esp32dev
+    & $pioExe run -e esp32dev
     if ($LASTEXITCODE -ne 0) { throw "Firmware build failed with exit code $LASTEXITCODE." }
 
     $firmwareBin = Join-Path $repoRoot '.pio\build\esp32dev\firmware.bin'
@@ -25,7 +39,7 @@ try {
 
     $uploadArguments = @('run', '-e', 'esp32dev', '-t', 'upload')
     if ($Port) { $uploadArguments += @('--upload-port', $Port) }
-    & $platformIo.Source @uploadArguments
+    & $pioExe @uploadArguments
     if ($LASTEXITCODE -ne 0) { throw "Firmware upload failed with exit code $LASTEXITCODE." }
     Write-Host 'Upload completed. Reconnect to the logger and verify /api/status reports firmware V19.'
 }

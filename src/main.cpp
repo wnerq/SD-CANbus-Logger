@@ -922,7 +922,7 @@ struct ObdPidValue { uint8_t pid; uint8_t length; uint8_t bytes[4]; bool valid; 
 static const uint8_t OBD_PID_VALUE_COUNT = 32;
 ObdPidValue obdPidValues[OBD_PID_VALUE_COUNT] = {};
 QueueHandle_t obdRxQueue = nullptr;
-volatile bool obdEnabled = false, obdPolling = false;
+volatile bool obdEnabled = false, obdPolling = false, obdAutoLogging = false;
 volatile bool obdStartRequested = false, obdStopRequested = false;
 uint32_t obdPollIntervalMs = 1000, obdNextPollMs = 0;
 uint32_t obdBitrate = 0;
@@ -3517,7 +3517,7 @@ void serviceOBD() {
     obdStartRequested=false;
     if (!canInitialized || !canRxTaskStarted || canTxActive || canTxModeConfigured || canLoggingActive || canLoggingStopping || canLogRotating) { snprintf(obdLastError,sizeof(obdLastError),"Stop CAN capture and other CAN transmission before starting OBD mode"); snprintf(obdState,sizeof(obdState),"ERROR"); return; }
     if(obdRxQueue)xQueueReset(obdRxQueue);
-    obdEnabled=true; obdBitrate=500000; obdPollIndex=0; obdDtcMode=0; obdInitialRead=false; memset(obdSupported,0,sizeof(obdSupported));memset(obdPidValues,0,sizeof(obdPidValues)); strcpy(obdDtcJson,"[]");strcpy(obdDtcCurrent,"[]");strcpy(obdDtcPending,"[]");strcpy(obdDtcPermanent,"[]");
+    obdEnabled=true; obdAutoLogging=false; obdBitrate=500000; obdPollIndex=0; obdDtcMode=0; obdInitialRead=false; memset(obdSupported,0,sizeof(obdSupported));memset(obdPidValues,0,sizeof(obdPidValues)); strcpy(obdDtcJson,"[]");strcpy(obdDtcCurrent,"[]");strcpy(obdDtcPending,"[]");strcpy(obdDtcPermanent,"[]");
     if (!reconfigureTWAI(TWAI_MODE_LISTEN_ONLY,obdBitrate)) { obdEnabled=false; snprintf(obdState,sizeof(obdState),"ERROR"); strcpy(obdLastError,"Could not configure 500 kbit/s"); return; }
     snprintf(obdState,sizeof(obdState),"AUTODETECT 500K"); obdSendRequest(1,0); return;
   }
@@ -3526,6 +3526,10 @@ void serviceOBD() {
   if (obdStopRequested) {
     if (canTxActive || canTxPending || canTxModeConfigured) { canTxActive=false; canTxStopRequested=true; return; }
     obdEnabled=false; obdStopRequested=false;
+    if (obdAutoLogging) {
+      obdAutoLogging = false;
+      stopCANLogging(false);
+    }
     uint32_t restoreBitrate=(canLoggingActive||canLoggingStopping)?obdBitrate:CAN_BITRATE;
     reconfigureTWAI(TWAI_MODE_LISTEN_ONLY,restoreBitrate);
     snprintf(obdState,sizeof(obdState),"OFF"); return;
@@ -3539,7 +3543,15 @@ void serviceOBD() {
   }
   if (obdFrameComplete) { obdFrameComplete=false; obdDecodeResponse();
     if (obdState[0]=='A') { // bitrate probe received
-      snprintf(obdState,sizeof(obdState),"CONNECTED %luK",(unsigned long)(obdBitrate/1000)); obdScanGroup=0; obdSendRequest(1,0);
+      snprintf(obdState,sizeof(obdState),"CONNECTED %luK",(unsigned long)(obdBitrate/1000));
+      if (obdPolling && !canLoggingActive && !canLoggingStopping && !canLogRotating && !canLogFileOpen) {
+        if (startCANLogging()) {
+          obdAutoLogging = true;
+        } else {
+          addEvent("WARN", "OBD live PID polling could not auto-start CAN binary logging");
+        }
+      }
+      obdScanGroup=0; obdSendRequest(1,0);
     } else if (obdService==1 && (obdPid%0x20)==0 && obdRespLength>=6) {
       uint32_t mask=((uint32_t)obdResp[2]<<24)|((uint32_t)obdResp[3]<<16)|((uint32_t)obdResp[4]<<8)|obdResp[5];
       if(obdRespLength>=6 && (mask&1)) { obdScanGroup++; if(obdScanGroup<7) { obdSendRequest(1,obdScanGroup*0x20); return; } }
@@ -6387,6 +6399,8 @@ td,th{text-align:left;padding:7px;border-bottom:1px solid #edf0f4;vertical-align
 th{color:#667085}
 #message{min-height:1.2em;color:#344054}
 .small{font-size:.83rem}
+.tx-field-err{border:2px solid #d92d20!important;background:#fef3f2!important;color:#b42318}
+.tx-status-err{color:#b42318!important;font-weight:600}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;border-radius:6px}
 </style>
 </head>
@@ -6625,7 +6639,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;padding:10px;
   <h3>Standard live PIDs</h3><div id="obdPids" class="small muted">Not connected</div>
   <div class="small muted">Supported PID numbers: <span id="obdSupported">--</span></div>
   <h3>Fault codes</h3><div id="obdCodes" class="small muted">Current, pending, and permanent codes will appear here.</div>
-  <p class="small muted">OBD mode probes 500 then 250 kbit/s using standard 11-bit CAN. Initial PID and current/pending/permanent code reads run once; polling is optional. Stop any active capture before connecting, then start capture after OBD mode is ready to log requests and responses at the detected bitrate. Starting OBD mode is blocked while another CAN transmitter is active.</p>
+  <p class="small muted">OBD mode probes 500 then 250 kbit/s using standard 11-bit CAN. Initial PID and current/pending/permanent code reads run once; polling is optional. When "Poll supported live PIDs" is checked, binary CAN logging to a .BIN file starts automatically once the OBD bitrate is detected and stops when OBD mode stops. Starting OBD mode is blocked while another CAN transmitter or active capture is running.</p>
 </section>
 
 <section class="card">
@@ -6904,8 +6918,11 @@ function addTxFrame(){
   clone.dataset.frame=String(txFrameCounter);
   clone.querySelector('h3').textContent='Frame '+txFrameCounter;
   clone.querySelector('.tx-id').value='0x123';
+  clone.querySelectorAll('.tx-field-err').forEach(el=>el.classList.remove('tx-field-err'));
   clone.querySelectorAll('.tx-byte').forEach(input=>input.value='00');
-  clone.querySelector('.tx-frame-status').textContent='Configuration only; select this panel to transmit';
+  const cloneStatus=clone.querySelector('.tx-frame-status');
+  cloneStatus.classList.remove('tx-status-err');
+  cloneStatus.textContent='Configuration only; select this panel to transmit';
   document.getElementById('txFrameList').appendChild(clone);
 }
 function parseTxNumber(text,format){
@@ -6921,28 +6938,63 @@ function parseTxNumber(text,format){
 }
 async function startTxFrame(button){
   const panel=button.closest('.tx-frame');
-  const id=parseTxNumber(panel.querySelector('.tx-id').value,panel.querySelector('.tx-id-format').value);
+  const statusEl=panel.querySelector('.tx-frame-status');
+  panel.querySelectorAll('.tx-field-err').forEach(el=>el.classList.remove('tx-field-err'));
+  statusEl.classList.remove('tx-status-err');
+  const idInput=panel.querySelector('.tx-id');
+  const idFormat=panel.querySelector('.tx-id-format').value;
   const extended=panel.querySelector('.tx-extended').value==='1';
-  const dlc=Number(panel.querySelector('.tx-dlc').value);
+  const dlcInput=panel.querySelector('.tx-dlc');
+  const rateInput=panel.querySelector('.tx-rate');
   const format=panel.querySelector('.tx-byte-format').value;
-  const rate=Number(panel.querySelector('.tx-rate').value);
+  const id=parseTxNumber(idInput.value,idFormat);
+  const maxId=extended?0x1FFFFFFF:0x7FF;
+  const dlc=Number(dlcInput.value);
+  const rate=Number(rateInput.value);
+  const errs=[];
+  if(!Number.isInteger(id)){
+    idInput.classList.add('tx-field-err');
+    errs.push(idFormat==='hex'?'Frame ID must be of the form: 0x123 (hex 0x0-0x'+(extended?'1FFFFFFF':'7FF')+')':'Frame ID must be a decimal integer (0-'+(extended?'536870911':'2047')+')');
+  }else if(id<0||id>maxId){
+    idInput.classList.add('tx-field-err');
+    errs.push('Frame ID out of range for '+(extended?'Extended 29-bit (0x0-0x1FFFFFFF)':'Standard 11-bit (0x0-0x7FF / 0-2047)'));
+  }
+  if(!Number.isInteger(dlc)||dlc<0||dlc>8){
+    dlcInput.classList.add('tx-field-err');
+    errs.push('DLC must be an integer from 0 to 8');
+  }
+  if(!Number.isInteger(rate)||rate<1||rate>1000){
+    rateInput.classList.add('tx-field-err');
+    errs.push('Transmit rate must be a whole number from 1 to 1000 Hz');
+  }
   const params=new URLSearchParams({id:String(id),extended:extended?'1':'0',dlc:String(dlc),rate:String(rate),cyclic:panel.querySelector('.tx-mode').value==='cyclic'?'1':'0',self:panel.querySelector('.tx-self').checked?'1':'0',noAck:panel.querySelector('.tx-noack').checked?'1':'0'});
   for(let i=0;i<8;i++){
-    const value=parseTxNumber(panel.querySelector('.tx-byte[data-byte="'+i+'"]').value,format);
-    if(!Number.isInteger(value)||value<0||value>255){panel.querySelector('.tx-frame-status').textContent='Invalid byte '+i+'; expected 0-255';return;}
-    params.set('b'+i,String(value));
+    const byteInput=panel.querySelector('.tx-byte[data-byte="'+i+'"]');
+    const value=parseTxNumber(byteInput.value,format);
+    if(!Number.isInteger(value)||value<0||value>255){
+      byteInput.classList.add('tx-field-err');
+      errs.push(format==='hex'?'Byte '+i+' must be hex of the form 0x00 or 00 (0x00-0xFF)':'Byte '+i+' must be a decimal integer (0-255)');
+    }else{
+      params.set('b'+i,String(value));
+    }
   }
-  if(!Number.isInteger(id)||id<0||id>(extended?0x1FFFFFFF:0x7FF)||!Number.isInteger(dlc)||dlc<0||dlc>8||!Number.isInteger(rate)||rate<1||rate>1000){panel.querySelector('.tx-frame-status').textContent='Invalid ID, DLC, or rate';return;}
-  panel.querySelector('.tx-frame-status').textContent='Submitting configuration...';
+  if(errs.length){
+    statusEl.classList.add('tx-status-err');
+    statusEl.textContent=errs.join(' | ');
+    return;
+  }
+  statusEl.textContent='Submitting configuration...';
   try{
     const response=await fetch('/api/tx/start',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params});
     const result=await response.json();
     if(!response.ok)throw new Error(result.error||'HTTP '+response.status);
-    panel.querySelector('.tx-frame-status').textContent='Accepted; controller mode transition pending';
+    statusEl.textContent='Accepted; controller mode transition pending';
     await refreshTxStatus();
-  }catch(e){panel.querySelector('.tx-frame-status').textContent='TX start rejected: '+e.message;}
+  }catch(e){statusEl.classList.add('tx-status-err');statusEl.textContent='TX start rejected: '+e.message;}
 }
 async function stopTx(){
+  document.querySelectorAll('.tx-frame .tx-field-err').forEach(el=>el.classList.remove('tx-field-err'));
+  document.querySelectorAll('.tx-frame-status').forEach(el=>el.classList.remove('tx-status-err'));
   try{const response=await fetch('/api/tx/stop',{method:'POST'});if(!response.ok)throw new Error('HTTP '+response.status);await refreshTxStatus();}
   catch(e){setText('txStatus','Stop request failed: '+e.message);}
 }
@@ -6950,7 +7002,7 @@ async function refreshTxStatus(){
   try{
     const s=await fetchJson('/api/tx');
     setText('txStatus','State: '+s.state+' | TWAI mode: '+s.mode+' | Submitted / successful / failed: '+s.submitted+' / '+s.succeeded+' / '+s.failed+' | Queue busy: '+s.busy+' | Last error: '+s.lastError);
-    document.querySelectorAll('.tx-frame-status').forEach(el=>{if(s.active)el.textContent='TX active: '+s.state;else if(s.state==='STOPPED')el.textContent='Stopped';});
+    document.querySelectorAll('.tx-frame-status').forEach(el=>{if(s.active){el.classList.remove('tx-status-err');el.textContent='TX active: '+s.state;}else if(s.state==='STOPPED'&&!el.classList.contains('tx-status-err'))el.textContent='Stopped';});
   }catch(e){setText('txStatus','TX status unavailable: '+e.message);}
 }
 
@@ -6975,10 +7027,11 @@ async function refreshOBD(){
 async function startOBD(){
   const interval=Number(document.getElementById('obdInterval').value);
   if(!Number.isInteger(interval)||interval<500||interval>60000){setText('obdMessage','Polling interval must be 500–60000 ms.');return;}
-  try{const b=new URLSearchParams({poll:document.getElementById('obdPoll').checked?'1':'0',interval:String(interval)});const r=await fetch('/api/obd/start',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b});if(!r.ok)throw new Error('HTTP '+r.status);setText('obdMessage','OBD session requested; probing 500 then 250 kbit/s.');await refreshOBD();}catch(e){setText('obdMessage','Could not start OBD: '+e.message);}
+  const pollChecked=document.getElementById('obdPoll').checked;
+  try{const b=new URLSearchParams({poll:pollChecked?'1':'0',interval:String(interval)});const r=await fetch('/api/obd/start',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b});if(!r.ok)throw new Error('HTTP '+r.status);setText('obdMessage',pollChecked?'OBD session requested; probing 500 then 250 kbit/s (auto-logging to .BIN once connected).':'OBD session requested; probing 500 then 250 kbit/s.');await refreshOBD();await refreshLogging();}catch(e){setText('obdMessage','Could not start OBD: '+e.message);}
 }
 async function readOBDCodes(){try{const r=await fetch('/api/obd/codes',{method:'POST'});if(!r.ok)throw new Error('HTTP '+r.status);setText('obdMessage','Reading current, pending, and permanent fault codes.');}catch(e){setText('obdMessage','Code read failed: '+e.message);}}
-async function stopOBD(){try{const r=await fetch('/api/obd/stop',{method:'POST'});if(!r.ok)throw new Error('HTTP '+r.status);setText('obdMessage','OBD mode stopping; CAN will return to 250 kbit/s listen-only.');}catch(e){setText('obdMessage','Stop failed: '+e.message);}}
+async function stopOBD(){try{const r=await fetch('/api/obd/stop',{method:'POST'});if(!r.ok)throw new Error('HTTP '+r.status);setText('obdMessage','OBD mode stopping; any auto-started .BIN log will finalize and CAN will return to 250 kbit/s listen-only.');await refreshLogging();}catch(e){setText('obdMessage','Stop failed: '+e.message);}}
 
 async function refreshCanFrames(){
   const host=document.getElementById('canFrames');
