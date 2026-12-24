@@ -2,12 +2,14 @@
 
 An ESP32-based, standalone CAN bus data logger with Wi-Fi connectivity, microSD storage, and a browser-based management interface.
 
-**Current firmware:** V17  
+**Current firmware:** V23  
 **Project status:** Active development; core CAN capture, SD file management, web control, and diagnostic functions are implemented.  
 **Hardware target:** SD-CANbus-Logger ESP32-based CAN logger board  
 **Microcontroller:** ESP32-D0WD-V3, reported revision 301  
 **Firmware framework:** Arduino-ESP32  
 **Known development environment:** Arduino IDE 1.8.19, ESP32 Arduino Core 3.3.11, ESP-IDF 5.5.5
+
+**Demo/Simulator:** https://wnerq.github.io/SD-CANbus-Logger/
 
 ---
 
