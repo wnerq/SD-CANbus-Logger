@@ -1,0 +1,1456 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SD-CANbus-Logger V23</title>
+<style>
+  body{font-family:Arial,Helvetica,sans-serif;margin:0;padding:16px;background:#f2f4f7;color:#111827;}
+  h1{margin:0 0 12px 0;font-size:22px;}
+  h2{margin:0 0 10px 0;font-size:16px;}
+  .page-nav{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px 0;}
+  .page-nav button{margin:0;background:#e5e7eb;color:#111827;border:1px solid #cbd5e1;}
+  .page-nav button.active{background:#0f766e;color:#fff;border-color:#0f766e;}
+  .page-panel{display:none;}
+  .page-panel.active{display:block;}
+  .page-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;}
+  .card{background:#fff;border:1px solid #d1d5db;border-radius:10px;padding:12px;margin-bottom:12px;}
+  .row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px solid #eee;font-size:14px;}
+  .row:last-child{border-bottom:none;}
+  .value{font-weight:bold;text-align:right;}
+  button{padding:8px 12px;border:none;border-radius:8px;background:#0f766e;color:#fff;cursor:pointer;margin-right:8px;margin-bottom:8px;}
+  button.secondary{background:#475569;}
+  button.danger{background:#b91c1c;}
+  button:disabled{opacity:.6;cursor:not-allowed;}
+  input,select{padding:7px;border:1px solid #cbd5e1;border-radius:6px;max-width:100%;}
+  .tx-field-err{border-color:#b91c1c!important;background:#fef2f2!important;}
+  .tx-status-err{color:#b91c1c;font-weight:bold;}
+  pre{background:#111827;color:#f9fafb;padding:10px;border-radius:8px;overflow:auto;font-size:12px;white-space:pre-wrap;}
+  table{width:100%;border-collapse:collapse;font-size:13px;}
+  th,td{border-bottom:1px solid #e5e7eb;padding:6px;text-align:left;vertical-align:top;}
+</style>
+</head>
+<body>
+<h1>SD-CANbus-Logger — V23</h1>
+<div class="page-nav" role="tablist" aria-label="Dashboard pages">
+  <button type="button" id="tabBtnOverview" class="active" onclick="showPage('overview')">Overview</button>
+  <button type="button" id="tabBtnCan" onclick="showPage('can')">CAN &amp; Logging</button>
+  <button type="button" id="tabBtnObd" onclick="showPage('obd')">OBD-II</button>
+  <button type="button" id="tabBtnDiagnostics" onclick="showPage('diagnostics')">Diagnostics</button>
+  <button type="button" id="tabBtnSystem" onclick="showPage('system')">System &amp; Files</button>
+</div>
+
+<div id="page-overview" class="page-panel active">
+  <div class="card">
+    <button onclick="runTest()">Run SD Test</button>
+    <button class="secondary" onclick="refreshAll()">Refresh</button>
+    <button class="danger" onclick="resetCounters()">Reset Counters</button>
+    <span id="actionStatus"></span>
+  </div>
+  <div class="page-grid">
+    <div class="card"><h2>System</h2><div id="sys"></div></div>
+    <div class="card"><h2>Wi-Fi / mDNS</h2><div id="wifi"></div></div>
+    <div class="card"><h2>SD Storage &amp; Performance</h2><div id="sd"></div></div>
+    <div class="card"><h2>Fault / LED Status</h2><div id="faultSummary"></div></div>
+  </div>
+</div>
+
+<div id="page-can" class="page-panel">
+  <div class="page-grid">
+    <div class="card"><h2>CAN Bus Monitor</h2><div id="can"></div></div>
+    <div class="card">
+      <h2>CAN Binary Logging</h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+        <button onclick="startCanLogging()">Start CAN Logging</button>
+        <button class="danger" onclick="stopCanLogging()">Stop CAN Logging</button>
+        <label style="font-size:13px;">File size (MiB) <input id="logFileSizeMiB" type="number" min="1" max="64" step="1" style="width:76px;"></label>
+        <button class="secondary" id="logConfigBtn" onclick="saveCanLogConfig()">Save Size</button>
+        <span id="logActionStatus" style="font-size:13px;"></span>
+      </div>
+      <div id="canLogging"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>CAN Transmit (Manual / Bench)</h2>
+    <div style="font-size:13px;color:#475569;margin-bottom:8px;">
+      Use NORMAL only on a real terminated CAN bus with another ACK node. Use NO_ACK_TEST for single-node bench oscilloscope testing without a second node. Sending returns to LISTEN_ONLY when stopped.
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+      <label style="font-size:13px;">Mode
+        <select id="txModeSelect" onchange="updateTxModeHint()">
+          <option value="NORMAL">NORMAL</option>
+          <option value="NO_ACK_TEST">NO_ACK_TEST</option>
+        </select>
+      </label>
+      <label style="font-size:13px;">ID (hex) <input id="txIdInput" value="123" style="width:90px;"></label>
+      <label style="font-size:13px;"><input id="txExtendedInput" type="checkbox"> Extended</label>
+      <label style="font-size:13px;"><input id="txRemoteInput" type="checkbox" onchange="updateTxDataFieldState()"> Remote</label>
+      <label style="font-size:13px;">DLC <input id="txDlcInput" type="number" min="0" max="8" value="4" style="width:62px;" onchange="updateTxDataFieldState()"></label>
+      <label style="font-size:13px;">Data (hex) <input id="txDataInput" value="11 22 33 44" style="width:190px;"></label>
+      <label style="font-size:13px;">Period ms <input id="txPeriodInput" type="number" min="0" max="60000" value="0" style="width:82px;"></label>
+      <label style="font-size:13px;"><input id="txSelfInput" type="checkbox"> Self-reception</label>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+      <button onclick="startCanTx()">Start / Send TX</button>
+      <button class="danger" onclick="stopCanTx()">Stop TX / LISTEN_ONLY</button>
+      <span id="txActionStatus" style="font-size:13px;"></span>
+    </div>
+    <div id="txModeHint" style="font-size:12px;color:#475569;margin-bottom:8px;"></div>
+    <div id="canTxStatus"></div>
+  </div>
+
+  <div class="card">
+    <h2>Recent CAN Frames (last 32, RX/TX)</h2>
+    <div style="overflow:auto;"><table><thead><tr><th>Time (ms)</th><th>Dir</th><th>ID</th><th>Type</th><th>DLC</th><th>Data</th></tr></thead><tbody id="canFrames"></tbody></table></div>
+  </div>
+</div>
+
+<div id="page-obd" class="page-panel">
+  <div class="card">
+    <h2>OBD-II Monitor / DTCs</h2>
+    <div style="font-size:13px;color:#475569;margin-bottom:8px;">
+      Starts OBD-II at 500 kbit/s by probing the vehicle bus in NORMAL mode (ISO 15765-4 11-bit). With the checkbox enabled, starting also turns on SD CAN logging and stopping turns it off. Reading codes queries current, pending, and permanent DTCs.
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+      <button onclick="startObd()">Start OBD-II</button>
+      <button class="danger" onclick="stopObd()">Stop OBD-II</button>
+      <button class="secondary" onclick="readObdCodes()">Read Codes</button>
+      <label style="font-size:13px;"><input id="obdAutoLogInput" type="checkbox" checked> Auto start/stop SD CAN logging</label>
+      <span id="obdActionStatus" style="font-size:13px;"></span>
+    </div>
+    <div id="obdStatus"></div>
+  </div>
+
+  <div class="card">
+    <h2>Live OBD-II PIDs</h2>
+    <div style="overflow:auto;"><table><thead><tr><th>PID</th><th>Name</th><th>Value</th><th>Unit</th><th>Age (ms)</th><th>Raw</th></tr></thead><tbody id="obdPids"></tbody></table></div>
+  </div>
+
+  <div class="card">
+    <h2>OBD-II Diagnostic Trouble Codes</h2>
+    <div style="overflow:auto;"><table><thead><tr><th>Category</th><th>Code</th><th>Raw</th></tr></thead><tbody id="obdDtcs"></tbody></table></div>
+  </div>
+</div>
+
+<div id="page-diagnostics" class="page-panel">
+  <div class="page-grid">
+    <div class="card">
+      <h2>Diagnostics &amp; Hardware Self-Test</h2>
+      <div style="font-size:13px;color:#475569;margin-bottom:8px;">
+        Manual diagnostics verify the LED visually, SD card read/write, CAN bus activity over 5 seconds, and Wi-Fi status.
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+        <button id="diagRunBtn" onclick="runDiagnostics()">Run Diagnostics</button>
+        <button class="secondary" id="diagSaveBtn" onclick="captureDiagnosticsCsv()">Save Diag CSV</button>
+        <button class="secondary" onclick="refreshDiagnostics()">Refresh Diagnostics</button>
+        <span id="diagActionStatus" style="font-size:13px;"></span>
+      </div>
+      <div id="diagLedConfirm" style="display:none;margin-bottom:10px;padding:8px;border:1px solid #f59e0b;border-radius:8px;background:#fffbeb;">
+        <span id="diagLedPrompt" style="font-size:13px;margin-right:8px;">Verify LED color</span>
+        <button onclick="confirmLed(true)">Pass</button>
+        <button class="danger" onclick="confirmLed(false)">Fail</button>
+      </div>
+      <div id="diagStatus"></div>
+      <div id="diagCsvStatus" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Verbose Diagnostics (RAM Buffer)</h2>
+      <div style="font-size:13px;color:#475569;margin-bottom:8px;">
+        Short-duration RAM-only capture for debugging HTTP, CAN, SD, and OBD issues without writing continuously to SD.
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+        <button onclick="verboseAction('start')">Start</button>
+        <button class="danger" onclick="verboseAction('stop')">Stop</button>
+        <button class="secondary" onclick="verboseAction('freeze')">Freeze</button>
+        <button class="secondary" onclick="verboseAction('resume')">Resume</button>
+        <button class="secondary" onclick="verboseAction('clear')">Clear</button>
+        <a id="verboseDownloadLink" href="/download-verbose" style="font-size:13px;">Download CSV</a>
+        <span id="verboseActionStatus" style="font-size:13px;"></span>
+      </div>
+      <div id="verboseStatus"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Active Faults</h2>
+    <div style="overflow:auto;"><table><thead><tr><th>Fault</th><th>Subsystem</th><th>Severity</th><th>State</th><th>Count</th><th>Last Details</th></tr></thead><tbody id="activeFaults"></tbody></table></div>
+  </div>
+
+  <div class="card">
+    <h2>Recent Fault History</h2>
+    <div style="overflow:auto;"><table><thead><tr><th>Boot</th><th>Uptime</th><th>Fault</th><th>Action</th><th>Severity</th><th>Count</th><th>Details</th></tr></thead><tbody id="faultEvents"></tbody></table></div>
+  </div>
+
+  <div class="card">
+    <h2>Diagnostic Events</h2>
+    <div style="overflow:auto;"><table><thead><tr><th>Uptime</th><th>Severity</th><th>Message</th></tr></thead><tbody id="events"></tbody></table></div>
+  </div>
+</div>
+
+<div id="page-system" class="page-panel">
+  <div class="page-grid">
+    <div class="card"><h2>HTTP Diagnostics</h2><div id="http"></div></div>
+    <div class="card"><h2>HTTP Error History</h2><div style="overflow:auto;"><table><thead><tr><th>Uptime</th><th>Method</th><th>Route</th><th>Status</th><th>Dur us</th><th>Heap</th></tr></thead><tbody id="httpErrors"></tbody></table></div></div>
+    <div class="card"><h2>Loop Timing Events</h2><div style="overflow:auto;"><table><thead><tr><th>Uptime</th><th>Kind</th><th>Value us</th><th>Threshold us</th><th>Route</th><th>Details</th></tr></thead><tbody id="loopEvents"></tbody></table></div></div>
+  </div>
+
+  <div class="card">
+    <h2>Diagnostic Files (/diag)</h2>
+    <div style="overflow:auto;"><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id="files"></tbody></table></div>
+  </div>
+
+  <div class="card"><h2>File Preview</h2><pre id="preview">Select a file from /diag to view.</pre></div>
+</div>
+
+<!-- In-browser mock interceptor for ESP32 V23 firmware API endpoints -->
+<script>
+(function(){
+  const bootTimeMs = Date.now();
+  let bootId = 1;
+  let simResetBaseMs = Date.now();
+  const buildStr = 'Dec 24 2026 12:07:00';
+
+  function uptimeMs(){ return Math.max(0, Date.now() - simResetBaseMs); }
+  function fmtUptime(ms){
+    const s = Math.floor(ms / 1000);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    return `${d}d ${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
+  }
+  function nowUptimeStr(){ return fmtUptime(uptimeMs()); }
+
+  const state = {
+    eventCount: 4,
+    events: [
+      { uptime: '0d 00:00:00', severity: 'INFO', message: 'Boot complete: SD-CANbus-Logger V23 (ESP32-D0WD-V3)' },
+      { uptime: '0d 00:00:01', severity: 'INFO', message: 'SD card mounted: SDHC/SDXC 30436.0 MB' },
+      { uptime: '0d 00:00:01', severity: 'INFO', message: 'Wi-Fi AP started: SD-CANbus-Logger (192.168.4.1)' },
+      { uptime: '0d 00:00:02', severity: 'INFO', message: 'CAN controller initialized in LISTEN_ONLY at 500 kbit/s' }
+    ],
+    httpRequests: 12,
+    httpStatusRequests: 4,
+    httpClientErrorReports: 0,
+    httpErrorResponses: 0,
+    httpLastRoute: '/api/status',
+    httpLastStatusCode: 200,
+    httpLastDurationUs: 1420,
+    httpMaxDurationUs: 6840,
+    httpMaxRoute: '/api/files',
+    httpMaxStatusCode: 200,
+    loopCount: 18420,
+    loopLastDurationUs: 185,
+    loopMaxDurationUs: 4120,
+    loopLastGapUs: 1020,
+    loopMaxGapUs: 18400,
+    loopTimingEventCount: 1,
+    loopEvents: [
+      { uptime: '0d 00:00:02', kind: 'SLOW_LOOP', valueUs: 18400, thresholdUs: 15000, route: '/', details: 'Initial dashboard serve' }
+    ],
+    httpErrors: [],
+    sdTestResult: 'PASS',
+    sdTestCount: 1,
+    sdTestDurationMs: 42,
+    sdWriteOperations: 14,
+    sdWriteFailures: 0,
+    sdLastWriteMs: 3.2,
+    sdMaxWriteMs: 8.7,
+    sdAverageWriteMs: 3.8,
+    sdReadOperations: 9,
+    sdReadFailures: 0,
+    sdLastReadMs: 1.4,
+    sdMaxReadMs: 4.1,
+    sdUsedMB: 18.4,
+    sdTotalMB: 30428.0,
+    canState: 'RUNNING',
+    canTxMode: 'LISTEN_ONLY',
+    canBitrate: 500000,
+    canFramesReceived: 12,
+    canStandardFrames: 11,
+    canExtendedFrames: 1,
+    canRemoteFrames: 0,
+    canHistoryOverwrites: 0,
+    canDriverRxQueueDepth: 0,
+    canDriverRxQueueMaxDepth: 4,
+    canFrames: [],
+    tx: {
+      active: false,
+      mode: 'LISTEN_ONLY',
+      id: 0x123,
+      extended: false,
+      remote: false,
+      dlc: 4,
+      data: [0x11, 0x22, 0x33, 0x44],
+      periodMs: 0,
+      selfReception: false,
+      sentCount: 0,
+      failCount: 0,
+      lastError: '',
+      lastTxUptimeMs: 0,
+      timerId: null
+    },
+    logging: {
+      active: false,
+      filePath: '',
+      fileSizeMiB: 8,
+      recordsQueued: 0,
+      recordsWritten: 0,
+      recordsDropped: 0,
+      bytesWritten: 0,
+      filesCreated: 0,
+      flushCount: 0,
+      queueDepth: 0,
+      queueMaxDepth: 0,
+      fileSeq: 0,
+      lastError: ''
+    },
+    obd: {
+      active: false,
+      state: 'STOPPED',
+      protocol: 'ISO 15765-4 CAN (11-bit, 500 kbit/s)',
+      bitrate: 500000,
+      supportedPidCount: 0,
+      requestsSent: 0,
+      responsesReceived: 0,
+      timeouts: 0,
+      lastPollMs: 0,
+      lastError: '',
+      autoStartedLog: false,
+      pids: [],
+      dtcs: [],
+      pollTick: 0
+    },
+    diagnostics: {
+      running: false,
+      step: 'IDLE',
+      overall: 'NOT_RUN',
+      ledState: 'IDLE',
+      ledPrompt: '',
+      awaitingConfirmation: false,
+      confirmStep: '',
+      sdResult: 'NOT_RUN',
+      canResult: 'NOT_RUN',
+      wifiResult: 'NOT_RUN',
+      ledResult: 'NOT_RUN',
+      canFramesObserved: 0,
+      lastSummary: 'No diagnostic run yet.',
+      completedAtMs: 0,
+      steps: [],
+      timerId: null
+    },
+    diagCapture: {
+      lastSavedPath: '/diag/DIAG_00001.CSV',
+      lastSavedBytes: 1248,
+      captureCount: 1,
+      lastError: ''
+    },
+    verbose: {
+      running: false,
+      frozen: false,
+      entryCount: 14,
+      capacity: 256,
+      overwrites: 0,
+      dropped: 0,
+      bytesApprox: 1960,
+      lastEvent: 'Initialized RAM ring buffer'
+    },
+    faults: {
+      active: [],
+      events: [
+        { bootId: 1, uptime: '0d 00:00:01', fault: 'NONE', action: 'BOOT_OK', severity: 'INFO', count: 1, details: 'All subsystems healthy at startup' }
+      ]
+    },
+    files: {
+      '/diag/FAULTS.CSV': { size: 128, content: 'boot_id,uptime,fault,action,severity,count,details\n1,0d 00:00:01,NONE,BOOT_OK,INFO,1,All subsystems healthy at startup\n' },
+      '/diag/SDTEST.TXT': { size: 64, content: 'SD-CANbus-Logger V23 read/write/append verification OK\n' },
+      '/diag/DIAG_00001.CSV': { size: 1248, content: 'key,value\nfirmware,V23\nchip,ESP32-D0WD-V3\nsd_ready,true\ncan_bitrate,500000\nhealth,PASS\n' }
+    }
+  };
+
+  function pushEvent(severity, message){
+    state.eventCount++;
+    state.events.unshift({ uptime: nowUptimeStr(), severity, message });
+    if (state.events.length > 40) state.events.pop();
+  }
+
+  function pushCanFrame(frame){
+    state.canFrames.unshift(frame);
+    if (state.canFrames.length > 32){
+      state.canFrames.pop();
+      state.canHistoryOverwrites++;
+    }
+    if (state.logging.active && state.logging.filePath){
+      state.logging.recordsQueued++;
+      state.logging.recordsWritten++;
+      state.logging.bytesWritten += 16;
+      state.logging.queueDepth = Math.min(8, state.logging.queueDepth + 1);
+      state.logging.queueMaxDepth = Math.max(state.logging.queueMaxDepth, state.logging.queueDepth);
+      const f = state.files[state.logging.filePath];
+      if (f){
+        f.size = state.logging.bytesWritten;
+      }
+      state.sdWriteOperations++;
+      state.sdUsedMB = Number((18.4 + state.logging.bytesWritten / 1048576).toFixed(3));
+      setTimeout(() => { state.logging.queueDepth = Math.max(0, state.logging.queueDepth - 1); }, 50);
+    }
+  }
+
+  function seedInitialFrames(){
+    const samples = [
+      { id: 0x0C6, extended: false, remote: false, direction: 'RX', dlc: 8, data: [0x1A,0x2B,0x00,0x45,0x10,0x02,0x88,0x01] },
+      { id: 0x201, extended: false, remote: false, direction: 'RX', dlc: 8, data: [0x0B,0xB8,0x00,0x00,0x12,0x34,0x00,0x00] },
+      { id: 0x350, extended: false, remote: false, direction: 'RX', dlc: 6, data: [0x44,0x55,0x66,0x77,0x88,0x99] },
+      { id: 0x7E8, extended: false, remote: false, direction: 'RX', dlc: 8, data: [0x04,0x41,0x0C,0x1A,0xF8,0xAA,0xAA,0xAA] },
+      { id: 0x18DAF110, extended: true, remote: false, direction: 'RX', dlc: 8, data: [0x03,0x41,0x05,0x68,0x55,0x55,0x55,0x55] }
+    ];
+    const nowUs = uptimeMs() * 1000;
+    samples.forEach((s, idx) => {
+      state.canFrames.push(Object.assign({ timestampUs: Math.max(0, nowUs - (samples.length - idx) * 120000) }, s));
+    });
+  }
+  seedInitialFrames();
+
+  // Periodic realistic CAN RX traffic
+  setInterval(() => {
+    const r = Math.random();
+    let frame;
+    if (r < 0.4){
+      const rpmRaw = 3200 + Math.floor(Math.sin(Date.now() / 1200) * 600);
+      frame = {
+        timestampUs: uptimeMs() * 1000,
+        id: 0x201,
+        extended: false,
+        remote: false,
+        direction: 'RX',
+        dlc: 8,
+        data: [(rpmRaw >> 8) & 0xFF, rpmRaw & 0xFF, 0x00, Math.floor(20 + Math.random()*5), 0x12, 0x34, 0x00, 0x00]
+      };
+    } else if (r < 0.75){
+      const temp = 84 + Math.floor(Math.random() * 4);
+      frame = {
+        timestampUs: uptimeMs() * 1000,
+        id: 0x350,
+        extended: false,
+        remote: false,
+        direction: 'RX',
+        dlc: 6,
+        data: [temp, 0x55, Math.floor(Math.random()*255), 0x77, 0x88, 0x99]
+      };
+    } else {
+      frame = {
+        timestampUs: uptimeMs() * 1000,
+        id: 0x0C6,
+        extended: false,
+        remote: false,
+        direction: 'RX',
+        dlc: 8,
+        data: [0x1A, 0x2B, Math.floor(Math.random()*16), 0x45, 0x10, 0x02, 0x88, 0x01]
+      };
+    }
+    state.canFramesReceived++;
+    if (frame.extended) state.canExtendedFrames++; else state.canStandardFrames++;
+    pushCanFrame(frame);
+    if (state.diagnostics.running && state.diagnostics.step === 'CAN_ACTIVITY'){
+      state.diagnostics.canFramesObserved++;
+    }
+    if (state.obd.active){
+      state.obd.pollTick++;
+      state.obd.requestsSent += 2;
+      state.obd.responsesReceived += 2;
+      state.obd.lastPollMs = 14 + Math.floor(Math.random() * 12);
+      const t = Date.now() / 1000;
+      const rpm = Math.round(780 + Math.abs(Math.sin(t * 0.45)) * 1850);
+      const speed = Math.round(Math.abs(Math.sin(t * 0.2)) * 88);
+      const coolant = Math.round(86 + Math.sin(t * 0.1) * 4);
+      const voltage = (13.9 + Math.sin(t * 0.7) * 0.2).toFixed(2);
+      const throttle = Math.round(14 + Math.abs(Math.sin(t * 0.5)) * 38);
+      const load = Math.round(22 + Math.abs(Math.sin(t * 0.4)) * 34);
+      state.obd.pids = [
+        { pid: '0x0C', name: 'Engine RPM', value: String(rpm), unit: 'rpm', ageMs: 42, raw: '04 41 0C ' + ((rpm*4)>>8).toString(16).toUpperCase().padStart(2,'0') + ' ' + ((rpm*4)&0xFF).toString(16).toUpperCase().padStart(2,'0') },
+        { pid: '0x0D', name: 'Vehicle Speed', value: String(speed), unit: 'km/h', ageMs: 55, raw: '03 41 0D ' + speed.toString(16).toUpperCase().padStart(2,'0') },
+        { pid: '0x05', name: 'Coolant Temp', value: String(coolant), unit: 'C', ageMs: 120, raw: '03 41 05 ' + (coolant+40).toString(16).toUpperCase().padStart(2,'0') },
+        { pid: '0x42', name: 'Control Module Voltage', value: String(voltage), unit: 'V', ageMs: 180, raw: '04 41 42 36 80' },
+        { pid: '0x11', name: 'Throttle Position', value: String(throttle), unit: '%', ageMs: 68, raw: '03 41 11 ' + Math.round(throttle*2.55).toString(16).toUpperCase().padStart(2,'0') },
+        { pid: '0x04', name: 'Calculated Engine Load', value: String(load), unit: '%', ageMs: 74, raw: '03 41 04 ' + Math.round(load*2.55).toString(16).toUpperCase().padStart(2,'0') }
+      ];
+    }
+    state.loopCount += 120;
+    state.loopLastDurationUs = 160 + Math.floor(Math.random() * 140);
+    state.loopLastGapUs = 980 + Math.floor(Math.random() * 250);
+  }, 1000);
+
+  function startCanLoggingInternal(){
+    if (state.logging.active) return { ok: true, alreadyActive: true, filePath: state.logging.filePath };
+    state.logging.fileSeq++;
+    const name = `/diag/CAN_${String(state.logging.fileSeq).padStart(5,'0')}.BIN`;
+    state.logging.active = true;
+    state.logging.filePath = name;
+    state.logging.recordsQueued = 0;
+    state.logging.recordsWritten = 0;
+    state.logging.recordsDropped = 0;
+    state.logging.bytesWritten = 64;
+    state.logging.filesCreated++;
+    state.logging.flushCount++;
+    state.logging.lastError = '';
+    state.files[name] = { size: 64, content: `[Simulated binary CAN log ${name} — ${state.logging.fileSizeMiB} MiB limit]` };
+    pushEvent('INFO', `CAN binary logging started: ${name}`);
+    return { ok: true, filePath: name };
+  }
+
+  function stopCanLoggingInternal(){
+    if (!state.logging.active) return { ok: true, alreadyStopped: true };
+    const oldPath = state.logging.filePath;
+    state.logging.active = false;
+    state.logging.flushCount++;
+    pushEvent('INFO', `CAN binary logging stopped: ${oldPath} (${state.logging.recordsWritten} records)`);
+    return { ok: true, filePath: oldPath };
+  }
+
+  function sendOneTxFrame(){
+    const f = {
+      timestampUs: uptimeMs() * 1000,
+      id: state.tx.id,
+      extended: state.tx.extended,
+      remote: state.tx.remote,
+      direction: state.tx.selfReception ? 'SELF' : 'TX',
+      dlc: state.tx.dlc,
+      data: state.tx.remote ? [] : state.tx.data.slice(0, state.tx.dlc)
+    };
+    state.tx.sentCount++;
+    state.tx.lastTxUptimeMs = uptimeMs();
+    pushCanFrame(f);
+  }
+
+  function jsonResponse(obj, status=200){
+    return new Response(JSON.stringify(obj), {
+      status,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  function buildStatus(){
+    const up = uptimeMs();
+    return {
+      project: 'SD-CANbus-Logger',
+      firmware: 'V23',
+      build: buildStr,
+      arduinoCore: '3.1.3',
+      espIdf: 'v5.3.2',
+      chip: 'ESP32-D0WD-V3',
+      chipRevision: 3,
+      cpuMHz: 240,
+      flashMB: 4.0,
+      uptimeMs: up,
+      uptime: fmtUptime(up),
+      resetReason: 'POWERON_RESET',
+      health: 'PASS',
+      healthDetails: 'All core subsystems nominal',
+      heapFree: 198420 - Math.floor(Math.random() * 1024),
+      heapMinimum: 174208,
+      heapLargestBlock: 110592,
+      heapInternalFree: 198420,
+      heapFragmentationPercent: 12.4,
+      wifiMode: 'AP+STA',
+      apStarted: true,
+      apSsid: 'SD-CANbus-Logger',
+      apIp: '192.168.4.1',
+      apClients: 1,
+      staConfigured: false,
+      staSsid: '',
+      staConnected: false,
+      staState: 'NOT_CONFIGURED',
+      staIp: '0.0.0.0',
+      staRssi: 0,
+      staAttempts: 0,
+      staDisconnects: 0,
+      mdnsStarted: true,
+      mdnsHostname: 'sd-canbus-logger.local',
+      sdReady: true,
+      sdCardType: 'SDHC/SDXC',
+      sdCardMB: 30436.0,
+      sdTotalMB: state.sdTotalMB,
+      sdUsedMB: state.sdUsedMB,
+      sdFreeMB: Number((state.sdTotalMB - state.sdUsedMB).toFixed(3)),
+      sdMountFailures: 0,
+      sdTestResult: state.sdTestResult,
+      sdTestCount: state.sdTestCount,
+      sdTestDurationMs: state.sdTestDurationMs,
+      sdWriteOperations: state.sdWriteOperations,
+      sdWriteFailures: 0,
+      sdLastWriteMs: state.sdLastWriteMs,
+      sdMaxWriteMs: state.sdMaxWriteMs,
+      sdAverageWriteMs: state.sdAverageWriteMs,
+      sdReadOperations: state.sdReadOperations,
+      sdReadFailures: 0,
+      sdLastReadMs: state.sdLastReadMs,
+      sdMaxReadMs: state.sdMaxReadMs,
+      httpRequests: state.httpRequests,
+      httpStatusRequests: state.httpStatusRequests,
+      httpClientErrorReports: state.httpClientErrorReports,
+      httpErrorResponses: state.httpErrorResponses,
+      httpLastRoute: state.httpLastRoute,
+      httpLastStatusCode: state.httpLastStatusCode,
+      httpLastDurationUs: state.httpLastDurationUs,
+      httpMaxDurationUs: state.httpMaxDurationUs,
+      httpMaxRoute: state.httpMaxRoute,
+      httpMaxStatusCode: state.httpMaxStatusCode,
+      httpRootLastBuildUs: 1120,
+      httpRootMaxBuildUsSinceBoot: 1840,
+      httpRootLastSendUs: 2450,
+      httpRootMaxSendUsSinceBoot: 4210,
+      httpRootLastBodyBytes: 24120,
+      httpRootMaxBodyBytesSinceBoot: 24120,
+      httpRootLastStatusCode: 200,
+      httpRootLastHeaderAcceptedBytes: 182,
+      httpRootLastHeaderRequestedBytes: 182,
+      httpRootLastHeaderWriteUs: 94,
+      httpRootMaxHeaderWriteUsSinceBoot: 210,
+      httpRootLastBodyAcceptedBytes: 24120,
+      httpRootLastBodyRequestedBytes: 24120,
+      httpRootLastBodyWriteUs: 2150,
+      httpRootMaxBodyWriteUsSinceBoot: 3980,
+      httpRootLastWriteCalls: 3,
+      loopCount: state.loopCount,
+      loopLastDurationUs: state.loopLastDurationUs,
+      loopMaxDurationUs: state.loopMaxDurationUs,
+      loopLastGapUs: state.loopLastGapUs,
+      loopMaxGapUs: state.loopMaxGapUs,
+      loopTimingEventCount: state.loopTimingEventCount,
+      eventCount: state.eventCount,
+      faultActiveCount: state.faults.active.length,
+      ledState: state.diagnostics.ledState || 'IDLE',
+      faultLogReady: true,
+      faultQueueCount: 0,
+      faultQueueDrops: 0,
+      canState: state.canState,
+      canTxMode: state.canTxMode,
+      canBitrate: state.canBitrate,
+      canInitAttempts: 1,
+      canInitFailures: 0,
+      canBusOffCount: 0,
+      canRecoveryCount: 0,
+      canRxTaskRunning: true,
+      canRxTaskStarted: true,
+      canFramesReceived: state.canFramesReceived,
+      canStandardFrames: state.canStandardFrames,
+      canExtendedFrames: state.canExtendedFrames,
+      canRemoteFrames: state.canRemoteFrames,
+      canHistoryCount: state.canFrames.length,
+      canHistoryOverwrites: state.canHistoryOverwrites,
+      canDriverRxQueueDepth: state.canDriverRxQueueDepth,
+      canDriverRxQueueMaxDepth: state.canDriverRxQueueMaxDepth,
+      canRxQueueFullCount: 0,
+      canDriverRxMissedCount: 0,
+      canDriverRxOverrunCount: 0,
+      canDriverRxErrorCounter: 0,
+      canDriverTxErrorCounter: 0,
+      canDriverBusErrorCount: 0,
+      canDriverArbitrationLostCount: 0,
+      canReceiveErrors: 0
+    };
+  }
+
+  function parseBody(init){
+    const body = (init && init.body) ? String(init.body) : '';
+    if (!body) return {};
+    try {
+      if (body.trim().startsWith('{')) return JSON.parse(body);
+    } catch(_){}
+    const p = new URLSearchParams(body);
+    const out = {};
+    for (const [k,v] of p.entries()) out[k] = v;
+    return out;
+  }
+
+  const origFetch = window.fetch ? window.fetch.bind(window) : null;
+  window.fetch = async function(input, init){
+    const rawUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+    let urlObj;
+    try {
+      urlObj = new URL(rawUrl, window.location.origin);
+    } catch(_){
+      urlObj = { pathname: rawUrl.split('?')[0], searchParams: new URLSearchParams(rawUrl.split('?')[1] || '') };
+    }
+    const path = urlObj.pathname;
+    const method = ((init && init.method) || 'GET').toUpperCase();
+
+    if (!path.startsWith('/api/')){
+      if (origFetch) return origFetch(input, init);
+      return jsonResponse({ error: 'Not found' }, 404);
+    }
+
+    state.httpRequests++;
+    state.httpLastRoute = path;
+    state.httpLastStatusCode = 200;
+    state.httpLastDurationUs = 620 + Math.floor(Math.random() * 1400);
+
+    if (path === '/api/status' && method === 'GET'){
+      state.httpStatusRequests++;
+      return jsonResponse(buildStatus());
+    }
+    if (path === '/api/can-frames' && method === 'GET'){
+      return jsonResponse({ frames: state.canFrames.slice(0, 32), count: state.canFrames.length, overwrites: state.canHistoryOverwrites });
+    }
+    if (path === '/api/tx' && method === 'GET'){
+      return jsonResponse({
+        active: state.tx.active,
+        mode: state.canTxMode,
+        id: state.tx.id,
+        extended: state.tx.extended,
+        remote: state.tx.remote,
+        dlc: state.tx.dlc,
+        data: state.tx.data,
+        periodMs: state.tx.periodMs,
+        selfReception: state.tx.selfReception,
+        sentCount: state.tx.sentCount,
+        failCount: state.tx.failCount,
+        lastError: state.tx.lastError,
+        lastTxUptimeMs: state.tx.lastTxUptimeMs
+      });
+    }
+    if (path === '/api/tx/start' && method === 'POST'){
+      const p = parseBody(init);
+      const idStr = String(p.id || '123').trim().replace(/^0x/i, '');
+      const idVal = parseInt(idStr, 16);
+      const extended = String(p.extended) === 'true' || p.extended === true || p.extended === '1';
+      const remote = String(p.remote) === 'true' || p.remote === true || p.remote === '1';
+      const selfReception = String(p.selfReception || p.self) === 'true' || p.selfReception === true || p.self === '1';
+      const dlc = Math.max(0, Math.min(8, parseInt(p.dlc ?? '0', 10) || 0));
+      const periodMs = Math.max(0, Math.min(60000, parseInt(p.periodMs ?? '0', 10) || 0));
+      const mode = (String(p.mode || 'NORMAL').toUpperCase() === 'NO_ACK_TEST') ? 'NO_ACK_TEST' : 'NORMAL';
+      const dataStr = String(p.data || '').trim();
+      const dataBytes = dataStr ? dataStr.split(/[\s,]+/).filter(Boolean).map(x => parseInt(x, 16)).filter(n => !Number.isNaN(n) && n >= 0 && n <= 255) : [];
+
+      if (Number.isNaN(idVal) || idVal < 0 || (!extended && idVal > 0x7FF) || (extended && idVal > 0x1FFFFFFF)){
+        state.tx.lastError = 'Invalid CAN ID for selected frame format';
+        return jsonResponse({ ok: false, error: state.tx.lastError }, 400);
+      }
+      if (!remote && dataBytes.length !== dlc){
+        state.tx.lastError = `Expected ${dlc} hex data byte(s), got ${dataBytes.length}`;
+        return jsonResponse({ ok: false, error: state.tx.lastError }, 400);
+      }
+
+      if (state.tx.timerId){ clearInterval(state.tx.timerId); state.tx.timerId = null; }
+      state.canTxMode = mode;
+      state.tx.mode = mode;
+      state.tx.id = idVal;
+      state.tx.extended = extended;
+      state.tx.remote = remote;
+      state.tx.dlc = dlc;
+      state.tx.data = dataBytes;
+      state.tx.periodMs = periodMs;
+      state.tx.selfReception = selfReception;
+      state.tx.lastError = '';
+      sendOneTxFrame();
+      if (periodMs > 0){
+        state.tx.active = true;
+        state.tx.timerId = setInterval(sendOneTxFrame, Math.max(50, periodMs));
+        pushEvent('INFO', `Cyclic CAN TX started (${mode}) ID=0x${idVal.toString(16).toUpperCase()} period=${periodMs}ms`);
+      } else {
+        state.tx.active = false;
+        pushEvent('INFO', `One-shot CAN TX sent (${mode}) ID=0x${idVal.toString(16).toUpperCase()}`);
+      }
+      return jsonResponse({ ok: true, active: state.tx.active, mode: state.canTxMode, sentCount: state.tx.sentCount });
+    }
+    if (path === '/api/tx/stop' && method === 'POST'){
+      if (state.tx.timerId){ clearInterval(state.tx.timerId); state.tx.timerId = null; }
+      state.tx.active = false;
+      state.canTxMode = 'LISTEN_ONLY';
+      state.tx.mode = 'LISTEN_ONLY';
+      pushEvent('INFO', 'CAN TX stopped; returned to LISTEN_ONLY');
+      return jsonResponse({ ok: true, active: false, mode: 'LISTEN_ONLY' });
+    }
+    if (path === '/api/obd' && method === 'GET'){
+      return jsonResponse({
+        active: state.obd.active,
+        state: state.obd.state,
+        protocol: state.obd.protocol,
+        bitrate: state.obd.bitrate,
+        supportedPidCount: state.obd.supportedPidCount,
+        requestsSent: state.obd.requestsSent,
+        responsesReceived: state.obd.responsesReceived,
+        timeouts: state.obd.timeouts,
+        lastPollMs: state.obd.lastPollMs,
+        lastError: state.obd.lastError,
+        autoStartedLog: state.obd.autoStartedLog,
+        pids: state.obd.pids,
+        dtcs: state.obd.dtcs
+      });
+    }
+    if (path === '/api/obd/start' && method === 'POST'){
+      const p = parseBody(init);
+      const autoLog = String(p.autoLog) === 'true' || p.autoLog === true || p.autoLog === '1';
+      state.obd.active = true;
+      state.obd.state = 'POLLING';
+      state.obd.supportedPidCount = 6;
+      state.obd.lastError = '';
+      state.canTxMode = 'NORMAL';
+      if (autoLog && !state.logging.active){
+        startCanLoggingInternal();
+        state.obd.autoStartedLog = true;
+      }
+      pushEvent('INFO', 'OBD-II polling started at 500 kbit/s');
+      return jsonResponse({ ok: true, state: state.obd.state, autoStartedLog: state.obd.autoStartedLog });
+    }
+    if (path === '/api/obd/stop' && method === 'POST'){
+      const p = parseBody(init);
+      const autoLog = String(p.autoLog) === 'true' || p.autoLog === true || p.autoLog === '1';
+      state.obd.active = false;
+      state.obd.state = 'STOPPED';
+      state.canTxMode = 'LISTEN_ONLY';
+      if (autoLog && state.obd.autoStartedLog){
+        stopCanLoggingInternal();
+        state.obd.autoStartedLog = false;
+      }
+      pushEvent('INFO', 'OBD-II polling stopped');
+      return jsonResponse({ ok: true, state: state.obd.state });
+    }
+    if (path === '/api/obd/codes' && method === 'POST'){
+      state.obd.dtcs = [
+        { category: 'Current', code: 'P0300', raw: '03 00' },
+        { category: 'Pending', code: 'P0420', raw: '04 20' },
+        { category: 'Permanent', code: 'None', raw: '00 00' }
+      ];
+      pushEvent('INFO', 'OBD-II DTC scan complete (1 current, 1 pending)');
+      return jsonResponse({ ok: true, dtcs: state.obd.dtcs });
+    }
+    if (path === '/api/logging' && method === 'GET'){
+      return jsonResponse({
+        active: state.logging.active,
+        filePath: state.logging.filePath,
+        fileSizeMiB: state.logging.fileSizeMiB,
+        recordsQueued: state.logging.recordsQueued,
+        recordsWritten: state.logging.recordsWritten,
+        recordsDropped: state.logging.recordsDropped,
+        bytesWritten: state.logging.bytesWritten,
+        filesCreated: state.logging.filesCreated,
+        flushCount: state.logging.flushCount,
+        queueDepth: state.logging.queueDepth,
+        queueMaxDepth: state.logging.queueMaxDepth,
+        lastError: state.logging.lastError
+      });
+    }
+    if (path === '/api/logging/start' && method === 'POST'){
+      return jsonResponse(startCanLoggingInternal());
+    }
+    if (path === '/api/logging/stop' && method === 'POST'){
+      return jsonResponse(stopCanLoggingInternal());
+    }
+    if (path === '/api/logging/config' && method === 'POST'){
+      if (state.logging.active){
+        return jsonResponse({ ok: false, error: 'Stop logging before changing file size' }, 409);
+      }
+      const p = parseBody(init);
+      const sz = parseInt(p.fileSizeMiB ?? p.sizeMiB ?? '', 10);
+      if (Number.isNaN(sz) || sz < 1 || sz > 64){
+        return jsonResponse({ ok: false, error: 'File size must be between 1 and 64 MiB' }, 400);
+      }
+      state.logging.fileSizeMiB = sz;
+      pushEvent('INFO', `CAN log file size limit set to ${sz} MiB`);
+      return jsonResponse({ ok: true, fileSizeMiB: sz });
+    }
+    if ((path === '/api/diagnostics' || path === '/api/diagnostics/status') && method === 'GET'){
+      return jsonResponse({
+        running: state.diagnostics.running,
+        step: state.diagnostics.step,
+        overall: state.diagnostics.overall,
+        ledState: state.diagnostics.ledState,
+        awaitingConfirmation: state.diagnostics.awaitingConfirmation,
+        prompt: state.diagnostics.ledPrompt,
+        confirmStep: state.diagnostics.confirmStep,
+        sdResult: state.diagnostics.sdResult,
+        canResult: state.diagnostics.canResult,
+        wifiResult: state.diagnostics.wifiResult,
+        ledResult: state.diagnostics.ledResult,
+        canFramesObserved: state.diagnostics.canFramesObserved,
+        lastSummary: state.diagnostics.lastSummary,
+        steps: state.diagnostics.steps
+      });
+    }
+    if (path === '/api/diagnostics/run' && method === 'POST'){
+      state.diagnostics.running = true;
+      state.diagnostics.overall = 'RUNNING';
+      state.diagnostics.step = 'LED_RGB';
+      state.diagnostics.ledState = 'DIAG_GREEN';
+      state.diagnostics.awaitingConfirmation = true;
+      state.diagnostics.confirmStep = 'LED_RGB';
+      state.diagnostics.ledPrompt = 'Confirm onboard RGB LED is cycling Red / Green / Blue';
+      state.diagnostics.sdResult = 'PASS';
+      state.diagnostics.wifiResult = 'PASS';
+      state.diagnostics.canResult = 'PENDING';
+      state.diagnostics.ledResult = 'AWAITING_CONFIRMATION';
+      state.diagnostics.canFramesObserved = 0;
+      state.diagnostics.lastSummary = 'Awaiting operator LED confirmation...';
+      pushEvent('INFO', 'Manual diagnostics started (awaiting LED confirmation)');
+      return jsonResponse({ ok: true, step: state.diagnostics.step, awaitingConfirmation: true, prompt: state.diagnostics.ledPrompt });
+    }
+    if (path === '/api/diagnostics/confirm' && method === 'POST'){
+      const p = parseBody(init);
+      const passed = String(p.pass) === 'true' || p.pass === true || p.pass === '1' || String(p.result).toUpperCase() === 'PASS';
+      state.diagnostics.awaitingConfirmation = false;
+      state.diagnostics.ledResult = passed ? 'PASS' : 'FAIL';
+      state.diagnostics.ledState = passed ? 'IDLE' : 'FAULT';
+      state.diagnostics.step = 'CAN_ACTIVITY';
+      state.diagnostics.lastSummary = 'Observing CAN bus activity for 5s...';
+      if (state.diagnostics.timerId) clearTimeout(state.diagnostics.timerId);
+      state.diagnostics.timerId = setTimeout(() => {
+        state.diagnostics.running = false;
+        state.diagnostics.step = 'COMPLETE';
+        state.diagnostics.canResult = 'PASS';
+        state.diagnostics.overall = passed ? 'PASS' : 'FAIL';
+        state.diagnostics.lastSummary = `LED=${state.diagnostics.ledResult}, SD=${state.diagnostics.sdResult}, CAN=${state.diagnostics.canResult} (${state.diagnostics.canFramesObserved} frames), Wi-Fi=${state.diagnostics.wifiResult}`;
+        pushEvent(passed ? 'INFO' : 'WARN', `Diagnostics complete: ${state.diagnostics.overall}`);
+      }, 2000);
+      return jsonResponse({ ok: true, ledResult: state.diagnostics.ledResult, step: state.diagnostics.step });
+    }
+    if (path === '/api/diag-capture/status' && method === 'GET'){
+      return jsonResponse(state.diagCapture);
+    }
+    if (path === '/api/diag-capture' && method === 'POST'){
+      state.diagCapture.captureCount++;
+      const name = `/diag/DIAG_${String(state.diagCapture.captureCount).padStart(5,'0')}.CSV`;
+      const csv = `key,value\nfirmware,V23\nuptime,${nowUptimeStr()}\ncan_frames,${state.canFramesReceived}\nheap_free,198420\nsd_used_mb,${state.sdUsedMB}\n`;
+      state.files[name] = { size: csv.length, content: csv };
+      state.diagCapture.lastSavedPath = name;
+      state.diagCapture.lastSavedBytes = csv.length;
+      pushEvent('INFO', `Saved diagnostic snapshot: ${name}`);
+      return jsonResponse({ ok: true, path: name, bytes: csv.length });
+    }
+    if (path === '/api/verbose' && method === 'GET'){
+      return jsonResponse(state.verbose);
+    }
+    if (path.startsWith('/api/verbose/') && method === 'POST'){
+      const act = path.split('/').pop();
+      if (act === 'start'){ state.verbose.running = true; state.verbose.frozen = false; state.verbose.lastEvent = 'Verbose capture started'; }
+      else if (act === 'stop'){ state.verbose.running = false; state.verbose.lastEvent = 'Verbose capture stopped'; }
+      else if (act === 'freeze'){ state.verbose.frozen = true; state.verbose.lastEvent = 'Verbose buffer frozen'; }
+      else if (act === 'resume'){ state.verbose.frozen = false; state.verbose.lastEvent = 'Verbose buffer resumed'; }
+      else if (act === 'clear'){ state.verbose.entryCount = 0; state.verbose.bytesApprox = 0; state.verbose.lastEvent = 'Verbose buffer cleared'; }
+      return jsonResponse(Object.assign({ ok: true }, state.verbose));
+    }
+    if (path === '/api/faults' && method === 'GET'){
+      return jsonResponse({
+        bootId,
+        activeCount: state.faults.active.length,
+        queueCount: 0,
+        queueDrops: 0,
+        logReady: true,
+        ledState: state.diagnostics.ledState || 'IDLE',
+        active: state.faults.active,
+        events: state.faults.events
+      });
+    }
+    if (path === '/api/events' && method === 'GET'){
+      return jsonResponse({ events: state.events, count: state.eventCount });
+    }
+    if (path === '/api/http-errors' && method === 'GET'){
+      return jsonResponse({ errors: state.httpErrors });
+    }
+    if (path === '/api/loop-events' && method === 'GET'){
+      return jsonResponse({ events: state.loopEvents });
+    }
+    if (path === '/api/files' && method === 'GET'){
+      const list = Object.keys(state.files).sort().map(fullPath => ({
+        name: fullPath.replace(/^\/diag\//, ''),
+        path: fullPath,
+        size: state.files[fullPath].size
+      }));
+      return jsonResponse({ path: '/diag', files: list });
+    }
+    if (path === '/api/file' && method === 'GET'){
+      const fp = urlObj.searchParams.get('path') || '';
+      const entry = state.files[fp] || state.files['/diag/' + fp];
+      if (!entry) return jsonResponse({ error: 'File not found' }, 404);
+      return jsonResponse({ path: fp, size: entry.size, content: entry.content });
+    }
+    if (path === '/api/file/delete' && method === 'POST'){
+      const p = parseBody(init);
+      const fp = p.path || urlObj.searchParams.get('path') || '';
+      if (state.files[fp]){
+        delete state.files[fp];
+        pushEvent('INFO', `Deleted file ${fp}`);
+        return jsonResponse({ ok: true, path: fp });
+      }
+      return jsonResponse({ ok: false, error: 'File not found' }, 404);
+    }
+    if (path === '/api/test' && method === 'GET'){
+      state.sdTestCount++;
+      state.sdTestDurationMs = 34 + Math.floor(Math.random() * 18);
+      state.sdTestResult = 'PASS';
+      state.sdWriteOperations += 2;
+      state.sdReadOperations += 2;
+      state.sdLastWriteMs = 2.9;
+      state.sdLastReadMs = 1.2;
+      pushEvent('INFO', `SD test PASS (${state.sdTestDurationMs} ms)`);
+      return jsonResponse({ ok: true, result: 'PASS', durationMs: state.sdTestDurationMs });
+    }
+    if (path === '/api/reset' && method === 'POST'){
+      bootId++;
+      simResetBaseMs = Date.now();
+      state.canFramesReceived = 0;
+      state.canStandardFrames = 0;
+      state.canExtendedFrames = 0;
+      state.canRemoteFrames = 0;
+      state.httpRequests = 0;
+      state.httpStatusRequests = 0;
+      state.eventCount = 0;
+      state.events = [];
+      pushEvent('INFO', 'Counters reset by operator');
+      return jsonResponse({ ok: true });
+    }
+    if (path === '/api/client-error' && method === 'POST'){
+      state.httpClientErrorReports++;
+      return new Response(null, { status: 204 });
+    }
+    return jsonResponse({ error: `Unmocked endpoint: ${path}` }, 404);
+  };
+
+  // Intercept /download-verbose and /download?path=... cleanly
+  document.addEventListener('click', (ev) => {
+    const a = ev.target && ev.target.closest ? ev.target.closest('a') : null;
+    if (!a) return;
+    const href = a.getAttribute('href') || '';
+    if (href === '/download-verbose'){
+      ev.preventDefault();
+      const csv = 'uptime,subsystem,level,message\n' + state.events.map(e => `${e.uptime},SYS,${e.severity},"${e.message}"`).join('\n');
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const dl = document.createElement('a');
+      dl.href = URL.createObjectURL(blob);
+      dl.download = 'VERBOSE_V23.CSV';
+      dl.click();
+    } else if (href.startsWith('/download?path=')){
+      ev.preventDefault();
+      const fp = decodeURIComponent(href.split('path=')[1] || '');
+      const entry = state.files[fp];
+      if (!entry) return;
+      const blob = new Blob([entry.content || ''], { type: 'application/octet-stream' });
+      const dl = document.createElement('a');
+      dl.href = URL.createObjectURL(blob);
+      dl.download = fp.split('/').pop() || 'download.bin';
+      dl.click();
+    }
+  });
+})();
+</script>
+
+<script>
+const PAGE_IDS = ['overview','can','obd','diagnostics','system'];
+let currentPage = 'overview';
+let lastCanTxState = null;
+
+function esc(v){
+  return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function row(k,v){
+  return `<div class="row"><div>${esc(k)}</div><div class="value">${esc(v)}</div></div>`;
+}
+function showPage(page){
+  if (!PAGE_IDS.includes(page)) page = 'overview';
+  currentPage = page;
+  for (const id of PAGE_IDS){
+    const panel = document.getElementById('page-' + id);
+    const btn = document.getElementById('tabBtn' + id.charAt(0).toUpperCase() + id.slice(1));
+    if (panel) panel.classList.toggle('active', id === page);
+    if (btn) btn.classList.toggle('active', id === page);
+  }
+  try { history.replaceState(null, '', '#' + page); } catch(_){}
+}
+async function fetchJson(url, opts){
+  const r = await fetch(url, opts);
+  const txt = await r.text();
+  let data = null;
+  try { data = txt ? JSON.parse(txt) : null; } catch(_){}
+  if (!r.ok){
+    const err = new Error((data && data.error) ? data.error : `${r.status} ${r.statusText}`);
+    err.status = r.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+function fmtHexBytes(bytes){
+  if (!Array.isArray(bytes) || !bytes.length) return '';
+  return bytes.map(b => Number(b).toString(16).toUpperCase().padStart(2,'0')).join(' ');
+}
+function updateTxModeHint(){
+  const sel = document.getElementById('txModeSelect');
+  const hint = document.getElementById('txModeHint');
+  if (!sel || !hint) return;
+  hint.textContent = sel.value === 'NO_ACK_TEST'
+    ? 'NO_ACK_TEST: transmits without waiting for another node to ACK (bench oscilloscope testing).'
+    : 'NORMAL: requires another terminated CAN node to ACK frames on the bus.';
+}
+function updateTxDataFieldState(){
+  const rem = document.getElementById('txRemoteInput').checked;
+  const dataEl = document.getElementById('txDataInput');
+  dataEl.disabled = rem;
+  if (rem) dataEl.classList.remove('tx-field-err');
+}
+
+async function refreshStatus(){
+  const s = await fetchJson('/api/status');
+  document.getElementById('sys').innerHTML = [
+    row('Project', s.project),
+    row('Firmware', s.firmware),
+    row('Build', s.build),
+    row('Chip', `${s.chip} (rev ${s.chipRevision})`),
+    row('CPU / Flash', `${s.cpuMHz} MHz / ${s.flashMB} MB`),
+    row('Uptime', s.uptime),
+    row('Reset Reason', s.resetReason),
+    row('Health', `${s.health} — ${s.healthDetails}`),
+    row('Heap Free / Min', `${s.heapFree} / ${s.heapMinimum} B`),
+    row('Largest Block', `${s.heapLargestBlock} B`),
+    row('Fragmentation', `${s.heapFragmentationPercent}%`),
+    row('Loop Count', s.loopCount),
+    row('Loop Last / Max', `${s.loopLastDurationUs} / ${s.loopMaxDurationUs} us`)
+  ].join('');
+  document.getElementById('wifi').innerHTML = [
+    row('Mode', s.wifiMode),
+    row('AP SSID', s.apSsid),
+    row('AP IP', s.apIp),
+    row('AP Clients', s.apClients),
+    row('STA State', s.staState),
+    row('mDNS', s.mdnsStarted ? s.mdnsHostname : 'OFF')
+  ].join('');
+  document.getElementById('sd').innerHTML = [
+    row('Ready', s.sdReady ? 'YES' : 'NO'),
+    row('Card Type', s.sdCardType),
+    row('Total / Used / Free', `${s.sdTotalMB} / ${s.sdUsedMB} / ${s.sdFreeMB} MB`),
+    row('Mount Failures', s.sdMountFailures),
+    row('SD Test', `${s.sdTestResult} (${s.sdTestCount} runs, ${s.sdTestDurationMs} ms)`),
+    row('Writes / Fails', `${s.sdWriteOperations} / ${s.sdWriteFailures}`),
+    row('Write Last / Avg / Max', `${s.sdLastWriteMs} / ${s.sdAverageWriteMs} / ${s.sdMaxWriteMs} ms`),
+    row('Reads / Fails', `${s.sdReadOperations} / ${s.sdReadFailures}`),
+    row('Read Last / Max', `${s.sdLastReadMs} / ${s.sdMaxReadMs} ms`)
+  ].join('');
+  document.getElementById('faultSummary').innerHTML = [
+    row('Active Faults', s.faultActiveCount),
+    row('LED State', s.ledState),
+    row('Fault Log Ready', s.faultLogReady ? 'YES' : 'NO'),
+    row('Queue / Drops', `${s.faultQueueCount} / ${s.faultQueueDrops}`),
+    row('Events Logged', s.eventCount)
+  ].join('');
+  document.getElementById('can').innerHTML = [
+    row('State', s.canState),
+    row('TX Mode', s.canTxMode),
+    row('Bitrate', `${s.canBitrate} bit/s`),
+    row('RX Task', s.canRxTaskRunning ? 'RUNNING' : 'STOPPED'),
+    row('Frames RX', s.canFramesReceived),
+    row('Std / Ext / Rem', `${s.canStandardFrames} / ${s.canExtendedFrames} / ${s.canRemoteFrames}`),
+    row('History / Overwrites', `${s.canHistoryCount} / ${s.canHistoryOverwrites}`),
+    row('RX Queue / Max', `${s.canDriverRxQueueDepth} / ${s.canDriverRxQueueMaxDepth}`),
+    row('Missed / Overrun', `${s.canDriverRxMissedCount} / ${s.canDriverRxOverrunCount}`),
+    row('Err Cnt RX / TX', `${s.canDriverRxErrorCounter} / ${s.canDriverTxErrorCounter}`),
+    row('Bus Off / Recovery', `${s.canBusOffCount} / ${s.canRecoveryCount}`)
+  ].join('');
+  document.getElementById('http').innerHTML = [
+    row('Requests / Status', `${s.httpRequests} / ${s.httpStatusRequests}`),
+    row('Error Resp / Client Err', `${s.httpErrorResponses} / ${s.httpClientErrorReports}`),
+    row('Last Route', `${s.httpLastRoute} (${s.httpLastStatusCode}, ${s.httpLastDurationUs} us)`),
+    row('Max Route', `${s.httpMaxRoute} (${s.httpMaxStatusCode}, ${s.httpMaxDurationUs} us)`),
+    row('Root Build Last / Max', `${s.httpRootLastBuildUs} / ${s.httpRootMaxBuildUsSinceBoot} us`),
+    row('Root Send Last / Max', `${s.httpRootLastSendUs} / ${s.httpRootMaxSendUsSinceBoot} us`),
+    row('Root Body Bytes', s.httpRootLastBodyBytes)
+  ].join('');
+}
+
+async function refreshCanFrames(){
+  const d = await fetchJson('/api/can-frames');
+  const rows = (d.frames || []).map(f => {
+    const idHex = '0x' + Number(f.id).toString(16).toUpperCase().padStart(f.extended ? 8 : 3, '0');
+    const type = `${f.extended ? 'EXT' : 'STD'}${f.remote ? ' RTR' : ''}`;
+    return `<tr><td>${(Number(f.timestampUs||0)/1000).toFixed(1)}</td><td>${esc(f.direction)}</td><td>${esc(idHex)}</td><td>${esc(type)}</td><td>${esc(f.dlc)}</td><td>${esc(fmtHexBytes(f.data))}</td></tr>`;
+  }).join('');
+  document.getElementById('canFrames').innerHTML = rows || '<tr><td colspan="6">No CAN frames yet.</td></tr>';
+}
+
+async function refreshCanLogging(){
+  const d = await fetchJson('/api/logging');
+  const szEl = document.getElementById('logFileSizeMiB');
+  const btnEl = document.getElementById('logConfigBtn');
+  if (szEl && document.activeElement !== szEl) szEl.value = d.fileSizeMiB;
+  if (szEl) szEl.disabled = !!d.active;
+  if (btnEl) btnEl.disabled = !!d.active;
+  document.getElementById('canLogging').innerHTML = [
+    row('Active', d.active ? 'YES' : 'NO'),
+    row('Current File', d.filePath || '—'),
+    row('File Size Limit', `${d.fileSizeMiB} MiB`),
+    row('Queued / Written', `${d.recordsQueued} / ${d.recordsWritten}`),
+    row('Dropped', d.recordsDropped),
+    row('Bytes Written', d.bytesWritten),
+    row('Files Created', d.filesCreated),
+    row('Queue Depth / Max', `${d.queueDepth} / ${d.queueMaxDepth}`),
+    row('Last Error', d.lastError || 'None')
+  ].join('');
+}
+
+async function refreshCanTx(){
+  const d = await fetchJson('/api/tx');
+  lastCanTxState = d;
+  document.getElementById('canTxStatus').innerHTML = [
+    row('Active', d.active ? 'CYCLIC' : 'IDLE'),
+    row('Mode', d.mode),
+    row('ID', '0x' + Number(d.id).toString(16).toUpperCase()),
+    row('Format', `${d.extended ? 'EXT' : 'STD'}${d.remote ? ' RTR' : ''}`),
+    row('DLC / Period', `${d.dlc} / ${d.periodMs} ms`),
+    row('Sent / Failed', `${d.sentCount} / ${d.failCount}`),
+    row('Last Error', d.lastError || 'None')
+  ].join('');
+}
+
+async function startCanLogging(){
+  const st = document.getElementById('logActionStatus');
+  try {
+    const r = await fetchJson('/api/logging/start', { method:'POST' });
+    st.textContent = `Logging started: ${r.filePath || ''}`;
+    await Promise.all([refreshCanLogging(), refreshFiles()]);
+  } catch(e){ st.textContent = e.message; }
+}
+async function stopCanLogging(){
+  const st = document.getElementById('logActionStatus');
+  try {
+    await fetchJson('/api/logging/stop', { method:'POST' });
+    st.textContent = 'Logging stopped';
+    await Promise.all([refreshCanLogging(), refreshFiles()]);
+  } catch(e){ st.textContent = e.message; }
+}
+async function saveCanLogConfig(){
+  const st = document.getElementById('logActionStatus');
+  const val = document.getElementById('logFileSizeMiB').value;
+  try {
+    const r = await fetchJson('/api/logging/config', {
+      method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:`fileSizeMiB=${encodeURIComponent(val)}`
+    });
+    st.textContent = `Saved ${r.fileSizeMiB} MiB`;
+    await refreshCanLogging();
+  } catch(e){ st.textContent = e.message; }
+}
+
+async function startCanTx(){
+  const st = document.getElementById('txActionStatus');
+  st.className = '';
+  const body = new URLSearchParams({
+    mode: document.getElementById('txModeSelect').value,
+    id: document.getElementById('txIdInput').value,
+    extended: document.getElementById('txExtendedInput').checked ? 'true' : 'false',
+    remote: document.getElementById('txRemoteInput').checked ? 'true' : 'false',
+    dlc: document.getElementById('txDlcInput').value,
+    data: document.getElementById('txDataInput').value,
+    periodMs: document.getElementById('txPeriodInput').value,
+    selfReception: document.getElementById('txSelfInput').checked ? 'true' : 'false'
+  });
+  try {
+    const r = await fetchJson('/api/tx/start', { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: body.toString() });
+    st.textContent = r.active ? `Cyclic TX active (${r.mode})` : `One-shot TX sent (${r.mode})`;
+    await Promise.all([refreshCanTx(), refreshCanFrames(), refreshStatus()]);
+  } catch(e){
+    st.textContent = e.message;
+    st.className = 'tx-status-err';
+  }
+}
+async function stopCanTx(){
+  const st = document.getElementById('txActionStatus');
+  try {
+    await fetchJson('/api/tx/stop', { method:'POST' });
+    st.textContent = 'TX stopped (LISTEN_ONLY)';
+    await Promise.all([refreshCanTx(), refreshStatus()]);
+  } catch(e){ st.textContent = e.message; }
+}
+
+async function refreshObd(){
+  const d = await fetchJson('/api/obd');
+  document.getElementById('obdStatus').innerHTML = [
+    row('State', d.state),
+    row('Protocol', d.protocol),
+    row('Supported PIDs', d.supportedPidCount),
+    row('Requests / Responses', `${d.requestsSent} / ${d.responsesReceived}`),
+    row('Timeouts', d.timeouts),
+    row('Last Poll', `${d.lastPollMs} ms`),
+    row('Auto-started Log', d.autoStartedLog ? 'YES' : 'NO'),
+    row('Last Error', d.lastError || 'None')
+  ].join('');
+  document.getElementById('obdPids').innerHTML = (d.pids || []).map(p =>
+    `<tr><td>${esc(p.pid)}</td><td>${esc(p.name)}</td><td>${esc(p.value)}</td><td>${esc(p.unit)}</td><td>${esc(p.ageMs)}</td><td>${esc(p.raw)}</td></tr>`
+  ).join('') || '<tr><td colspan="6">Start OBD-II to poll live PIDs.</td></tr>';
+  document.getElementById('obdDtcs').innerHTML = (d.dtcs || []).map(c =>
+    `<tr><td>${esc(c.category)}</td><td>${esc(c.code)}</td><td>${esc(c.raw)}</td></tr>`
+  ).join('') || '<tr><td colspan="3">No DTCs read yet.</td></tr>';
+}
+async function startObd(){
+  const st = document.getElementById('obdActionStatus');
+  const autoLog = document.getElementById('obdAutoLogInput').checked;
+  try {
+    await fetchJson('/api/obd/start', { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:`autoLog=${autoLog}` });
+    st.textContent = 'OBD-II started';
+    await Promise.all([refreshObd(), refreshCanLogging(), refreshStatus()]);
+  } catch(e){ st.textContent = e.message; }
+}
+async function stopObd(){
+  const st = document.getElementById('obdActionStatus');
+  const autoLog = document.getElementById('obdAutoLogInput').checked;
+  try {
+    await fetchJson('/api/obd/stop', { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:`autoLog=${autoLog}` });
+    st.textContent = 'OBD-II stopped';
+    await Promise.all([refreshObd(), refreshCanLogging(), refreshStatus()]);
+  } catch(e){ st.textContent = e.message; }
+}
+async function readObdCodes(){
+  const st = document.getElementById('obdActionStatus');
+  try {
+    await fetchJson('/api/obd/codes', { method:'POST' });
+    st.textContent = 'DTC scan complete';
+    await refreshObd();
+  } catch(e){ st.textContent = e.message; }
+}
+
+async function refreshDiagnostics(){
+  const d = await fetchJson('/api/diagnostics/status');
+  const box = document.getElementById('diagLedConfirm');
+  box.style.display = d.awaitingConfirmation ? 'block' : 'none';
+  if (d.prompt) document.getElementById('diagLedPrompt').textContent = d.prompt;
+  document.getElementById('diagStatus').innerHTML = [
+    row('Overall', d.overall),
+    row('Current Step', d.step),
+    row('LED Test', d.ledResult),
+    row('SD Test', d.sdResult),
+    row('CAN Test', `${d.canResult} (${d.canFramesObserved} frames)`),
+    row('Wi-Fi Test', d.wifiResult),
+    row('Summary', d.lastSummary)
+  ].join('');
+  const c = await fetchJson('/api/diag-capture/status');
+  document.getElementById('diagCsvStatus').innerHTML = row('Last Saved CSV', `${c.lastSavedPath} (${c.lastSavedBytes} B)`);
+}
+async function runDiagnostics(){
+  const st = document.getElementById('diagActionStatus');
+  try {
+    await fetchJson('/api/diagnostics/run', { method:'POST' });
+    st.textContent = 'Diagnostics started';
+    await refreshDiagnostics();
+  } catch(e){ st.textContent = e.message; }
+}
+async function confirmLed(pass){
+  const st = document.getElementById('diagActionStatus');
+  try {
+    await fetchJson('/api/diagnostics/confirm', { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:`pass=${pass}` });
+    st.textContent = pass ? 'LED marked PASS' : 'LED marked FAIL';
+    await refreshDiagnostics();
+  } catch(e){ st.textContent = e.message; }
+}
+async function captureDiagnosticsCsv(){
+  const st = document.getElementById('diagActionStatus');
+  try {
+    const r = await fetchJson('/api/diag-capture', { method:'POST' });
+    st.textContent = `Saved ${r.path}`;
+    await Promise.all([refreshDiagnostics(), refreshFiles()]);
+  } catch(e){ st.textContent = e.message; }
+}
+async function refreshVerbose(){
+  const v = await fetchJson('/api/verbose');
+  document.getElementById('verboseStatus').innerHTML = [
+    row('Running / Frozen', `${v.running ? 'YES' : 'NO'} / ${v.frozen ? 'YES' : 'NO'}`),
+    row('Entries / Cap', `${v.entryCount} / ${v.capacity}`),
+    row('Approx Bytes', v.bytesApprox),
+    row('Last Event', v.lastEvent)
+  ].join('');
+}
+async function verboseAction(act){
+  const st = document.getElementById('verboseActionStatus');
+  try {
+    await fetchJson('/api/verbose/' + act, { method:'POST' });
+    st.textContent = `Verbose ${act} OK`;
+    await refreshVerbose();
+  } catch(e){ st.textContent = e.message; }
+}
+
+async function refreshFaults(){
+  const f = await fetchJson('/api/faults');
+  document.getElementById('activeFaults').innerHTML = (f.active || []).map(x =>
+    `<tr><td>${esc(x.fault)}</td><td>${esc(x.subsystem)}</td><td>${esc(x.severity)}</td><td>${esc(x.state)}</td><td>${esc(x.count)}</td><td>${esc(x.details)}</td></tr>`
+  ).join('') || '<tr><td colspan="6">No active faults.</td></tr>';
+  document.getElementById('faultEvents').innerHTML = (f.events || []).map(x =>
+    `<tr><td>${esc(x.bootId)}</td><td>${esc(x.uptime)}</td><td>${esc(x.fault)}</td><td>${esc(x.action)}</td><td>${esc(x.severity)}</td><td>${esc(x.count)}</td><td>${esc(x.details)}</td></tr>`
+  ).join('') || '<tr><td colspan="7">No fault events.</td></tr>';
+}
+async function refreshEvents(){
+  const d = await fetchJson('/api/events');
+  document.getElementById('events').innerHTML = (d.events || []).map(e =>
+    `<tr><td>${esc(e.uptime)}</td><td>${esc(e.severity)}</td><td>${esc(e.message)}</td></tr>`
+  ).join('') || '<tr><td colspan="3">No events.</td></tr>';
+}
+async function refreshHttpErrors(){
+  const d = await fetchJson('/api/http-errors');
+  document.getElementById('httpErrors').innerHTML = (d.errors || []).map(e =>
+    `<tr><td>${esc(e.uptime)}</td><td>${esc(e.method)}</td><td>${esc(e.route)}</td><td>${esc(e.status)}</td><td>${esc(e.durationUs)}</td><td>${esc(e.heap)}</td></tr>`
+  ).join('') || '<tr><td colspan="6">No HTTP errors recorded.</td></tr>';
+}
+async function refreshLoopEvents(){
+  const d = await fetchJson('/api/loop-events');
+  document.getElementById('loopEvents').innerHTML = (d.events || []).map(e =>
+    `<tr><td>${esc(e.uptime)}</td><td>${esc(e.kind)}</td><td>${esc(e.valueUs)}</td><td>${esc(e.thresholdUs)}</td><td>${esc(e.route)}</td><td>${esc(e.details)}</td></tr>`
+  ).join('') || '<tr><td colspan="6">No loop timing events.</td></tr>';
+}
+async function refreshFiles(){
+  const d = await fetchJson('/api/files?path=%2Fdiag');
+  document.getElementById('files').innerHTML = (d.files || []).map(f => {
+    const pEnc = encodeURIComponent(f.path);
+    return `<tr><td>${esc(f.name)}</td><td>${esc(f.size)} B</td><td><button class="secondary" onclick="viewFile('${pEnc}')">View</button><a href="/download?path=${pEnc}" style="margin-right:8px;font-size:13px;">Download</a><button class="danger" onclick="deleteFile('${pEnc}')">Delete</button></td></tr>`;
+  }).join('') || '<tr><td colspan="3">No files in /diag.</td></tr>';
+}
+async function viewFile(pEnc){
+  const fp = decodeURIComponent(pEnc);
+  const d = await fetchJson('/api/file?path=' + encodeURIComponent(fp));
+  document.getElementById('preview').textContent = `=== ${d.path} (${d.size} B) ===\n${d.content}`;
+}
+async function deleteFile(pEnc){
+  const fp = decodeURIComponent(pEnc);
+  await fetchJson('/api/file/delete', { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:'path=' + encodeURIComponent(fp) });
+  await refreshFiles();
+}
+async function runTest(){
+  const st = document.getElementById('actionStatus');
+  st.textContent = 'Running SD test...';
+  const r = await fetchJson('/api/test');
+  st.textContent = `SD Test: ${r.result} (${r.durationMs} ms)`;
+  await refreshAll();
+}
+async function resetCounters(){
+  await fetchJson('/api/reset', { method:'POST' });
+  document.getElementById('actionStatus').textContent = 'Counters reset';
+  await refreshAll();
+}
+async function refreshAll(){
+  await Promise.all([
+    refreshStatus(),
+    refreshCanFrames(),
+    refreshCanLogging(),
+    refreshCanTx(),
+    refreshObd(),
+    refreshDiagnostics(),
+    refreshVerbose(),
+    refreshFaults(),
+    refreshEvents(),
+    refreshHttpErrors(),
+    refreshLoopEvents(),
+    refreshFiles()
+  ]);
+}
+
+updateTxModeHint();
+updateTxDataFieldState();
+if (location.hash) showPage(location.hash.slice(1));
+refreshAll();
+setInterval(() => {
+  refreshStatus();
+  if (currentPage === 'can'){ refreshCanFrames(); refreshCanLogging(); refreshCanTx(); }
+  else if (currentPage === 'obd'){ refreshObd(); }
+  else if (currentPage === 'diagnostics'){ refreshDiagnostics(); refreshVerbose(); refreshFaults(); refreshEvents(); }
+  else if (currentPage === 'system'){ refreshHttpErrors(); refreshLoopEvents(); }
+}, 1500);
+</script>
+</body>
+</html>
